@@ -325,7 +325,8 @@ func TestAssessImpactFiltersByPathAndSegment(t *testing.T) {
 	putTestBytes(t, store, "tenant-a", "filter/a", bytes.Repeat([]byte("a"), 64))
 	putTestBytes(t, store, "tenant-a", "filter/b", bytes.Repeat([]byte("b"), 64))
 
-	firstID, firstPath := firstSegmentPath(t, store)
+	chunk, segment := firstChunkSnapshot(t, store, "tenant-a", "filter/a")
+	firstID, firstPath := chunk.SegmentID, store.segmentPath(&segment)
 	if err := store.fs.Remove(firstPath); err != nil {
 		t.Fatalf("remove first segment: %v", err)
 	}

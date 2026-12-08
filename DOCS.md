@@ -1,15 +1,31 @@
 # BlobFS 设计文档
 
-BlobFS 是一个本地海量对象存储库。核心目标是用简单的 Go 代码实现内容寻址、去重、可恢复 metadata、append-only 数据文件、显式目录和可控 GC，metadata log 直接内建于本地目录。
+BlobFS 是一个本地嵌入式对象存储库。核心目标是用简单的 Go 代码实现内容寻址、去重、可恢复 metadata、append-only 数据文件、显式目录和可控 GC，metadata log 直接内建于本地目录。
 
 ## 设计目标
 
 - 数据内容按 chunk 做 CAS 存储，读路径校验 chunk hash。
-- 文件系统 metadata 与物理数据分离，前台写入只提交短事务。
-- segment append 写入，将 payload 聚合到顺序写的大文件中。
+- 文件系统 metadata 与物理数据分离，数据准备后集中提交元数据；达到阈值的写入会同步执行 checkpoint。
+- 单次写入的 chunks 聚合到 append-only segment；不同 Put 独立封存 segment。
 - 数据生命周期由 metadata tombstone、GC 和 compaction 管理。
-- 海量目录操作采用 metadata-only rename 和 detach 语义。
-- 恢复和观测提供薄 struct API，调用方可按需封装 HTTP、Prometheus 或 OpenTelemetry。
+- 目录操作采用 metadata-only rename 和 detach 语义。
+- 恢复和观测通过 Go API 提供。
+
+## 源码职责
+
+| 范围 | 文件 |
+|---|---|
+| Store 生命周期、资源与后台任务 | [store.go](./store.go) |
+| 元数据记录、WAL、SUPER 与迁移调度 | [metadata.go](./metadata.go) |
+| 事务提交、checkpoint 调度与日志换代 | [store_meta.go](./store_meta.go) |
+| checkpoint 分片编解码、校验与发布 | [checkpoint.go](./checkpoint.go) |
+| 命名空间解析与对象元数据操作 | [store_obj.go](./store_obj.go) |
+| 内容准备/提交、分块与 segment 编码 | [store_io.go](./store_io.go)、[chunker.go](./chunker.go)、[segment.go](./segment.go) |
+| 快照读取、租约与回收 | [reader.go](./reader.go)、[lease.go](./lease.go)、[gc.go](./gc.go) |
+| VFS 与租户 io/fs 适配 | [vfs.go](./vfs.go)、[vfs_file.go](./vfs_file.go)、[tenantfs.go](./tenantfs.go) |
+| 快照遍历与文件清理 | [walk.go](./walk.go)、[cleanup.go](./cleanup.go) |
+| 完整性校验、影响分析、诊断与恢复 | [check.go](./check.go)、[degradation.go](./degradation.go)、[recovery.go](./recovery.go) |
+| 冻结的 v1 记录与 v1 → v2 迁移 | [v1_store_meta.go](./v1_store_meta.go) |
 
 ## 核心模型
 
@@ -49,7 +65,17 @@ base/
     LOCK
     SUPER0
     SUPER1
-    checkpoint.json
+    CLEAN_SHUTDOWN
+    checkpoint/
+      manifest.json
+      meta.json
+      tenants.jsonl
+      inodes/00.jsonl
+      dir_entries/00.jsonl
+      manifests/00.jsonl
+      chunks/00.jsonl
+      segments/00.jsonl
+    checkpoint_next/       # 仅在写入或恢复候选快照时存在
     txlog/
       000001.log
       000002.log
@@ -62,22 +88,16 @@ base/
       sessions/
 ```
 
-`segments` 使用固定两级 fanout，每级 1024 桶。segment 文件按 record 追加写入，payload 通过新 segment 表达更新。staging 目录用于写入前的临时 segment 和 VFS write session。
+segment 序号决定两级目录位置：每个二级目录容纳 1024 个文件，每个一级目录包含 1024 个二级目录，一级目录随序号递增。segment 文件按 record 追加写入，内容更新写入新 segment。staging 目录用于临时 segment 和 VFS write session。
 
 ## Chunk 与 Segment
 
-写入流经过 FastCDC-style 内容定义切分。默认 chunk 参数：
-
-```text
-min: 512 KiB
-avg: 4 MiB
-max: 16 MiB
-```
+写入流经过 FastCDC-style 内容定义切分，大小由 Chunking 配置控制。
 
 chunk id 由 SHA-256 计算：
 
 ```text
-DedupScopeTenant: sha256(tenant_id || bytes)
+DedupScopeTenant: sha256(tenant_id || NUL || bytes)
 DedupScopeGlobal: sha256(bytes)
 ```
 
@@ -103,7 +123,7 @@ payload 使用 zstd 压缩。读取 chunk 时校验 record header、payload leng
 metadata 使用 checkpoint + append-only txlog：
 
 ```text
-checkpoint.json
+checkpoint/{manifest.json,meta.json,tenants.jsonl,<group>/*.jsonl}
 txlog/<active-generation>.log
 SUPER0 / SUPER1
 ```
@@ -114,14 +134,32 @@ SUPER0 / SUPER1
 write txlog frame
 fsync txlog
 apply in-memory metadata
-update SUPER checkpoint txid/log generation
+update SUPER transaction position/log generation
 ```
 
-txlog frame 包含 magic、payload size、CRC 和 JSON transaction。完整 frame CRC 错误会使打开流程进入错误返回；崩溃造成的 torn tail 会按最后一个完整 frame 恢复，并通过 `Health` / `Diagnose` 报告 degraded warning。
+txlog frame 包含 magic、payload size、CRC 和 JSON transaction，读写共用 64 MiB payload 上限，超限写入返回 `ErrTooLarge`。回放检查事务连续性，恢复结果至少覆盖有效 SUPER 声明的事务位置。完整 frame CRC 或结构错误返回 `ErrCorrupt`；残缺尾部恢复到最后完整 frame，开放写入前截断并同步日志，再将句柄定位到新尾部。`Health` / `Diagnose` 保留本次断尾恢复告警。
 
-checkpoint 会写入紧凑 metadata snapshot，创建并同步新一代空 txlog，然后通过 `SUPER0` / `SUPER1` 切换活动 log。旧 log 在切换成功后删除；checkpoint 失败时继续使用原活动 txlog。
+当前 metadata 格式为 v2。checkpoint 保存六类记录，五个大表最多各分 256 个 JSON Lines 文件，租户表单独保存。每个打开的分片使用标准库默认的 4 KiB 有界缓冲，通过 json.Encoder 写入；Flush、文件 Sync、Close 完成后，才写入最后的 `manifest.json`。加载直接解码为各类记录，校验各分组 Count、文件完整性及记录键唯一性，租户根 inode 按 uint64 解码。
 
-checkpoint compaction 会清理已经完成生命周期的 deleted inode、manifest、chunk、segment，并裁剪 GC recent history。GC 总运行次数和最后 epoch 单独保存，让 checkpoint 大小保持有界。
+checkpoint 发布顺序：
+
+```text
+写入并同步 checkpoint_next 全部文件
+同步分片目录、checkpoint_next 和 meta 目录
+移除旧 checkpoint，将完整候选 rename 为 checkpoint
+同步 meta 目录
+创建并同步新 txlog，同步 txlog 目录
+原子更新 SUPER，文件和父目录均同步
+关闭并移除旧 txlog
+```
+
+候选未完整持久化时保留当前 checkpoint。发布失败保留可恢复目录；再次保存前先完成已有完整候选的发布。打开时完整解析候选后再替换当前快照，部分候选由当前快照和日志恢复。候选快照读取遇到权限或设备 I/O 错误时保留文件并返回原错误。快照缺失且日志无法连续重建时返回错误，恢复失败不执行 staging/orphan 清理。文件系统后端应支持同一文件系统内的原子 Rename、文件 Sync 和目录 Sync。
+
+WAL 写入/Sync 失败会禁止后续元数据写入和 checkpoint；活动日志指针切换结果不确定时也如此。`Health` 显示 READ_ONLY，已提交的内存快照仍可读，`Close` 释放资源并返回原错误，保留日志供重开回放。指针切换前的 checkpoint 失败可继续使用原活动日志。
+
+事务可能已提交但随后 SUPER/checkpoint 维护失败，因此写入返回错误不等于回滚。进入 WAL 提交后，Put 和 GC 保留可能被日志引用的 segment；调用方重开并查询对象确认结果。发布前的校验、输入或数据准备失败会清理未提交文件，清理错误随原错误返回。
+
+checkpoint compaction 清理已完成生命周期的 deleted 记录，并裁剪 GC recent history。引用计数告警使用元数据锁统一保护且数量有界，checkpoint 不自动清除，调用方通过 `ClearRefCountWarnings` 显式清理。`SUPER0/SUPER1.format_version` 仍是版本真源；v1 类型和迁移保存在冻结的 `v1_store_meta.go`。
 
 ## 写入流程
 
@@ -142,7 +180,7 @@ checkpoint compaction 会清理已经完成生命周期的 deleted inode、manif
 payload durable -> segment visible -> metadata durable -> inode visible
 ```
 
-metadata 提交失败时，对象保持未发布状态；已准备的 segment 会被清理，清理失败会随错误返回。
+写入的错误与提交结果按前述 WAL 语义处理；提交结果不确定时保留数据供恢复。
 
 ## 读取流程
 
@@ -160,7 +198,7 @@ verify CRC, size, chunk hash
 return bytes
 ```
 
-`OpenRange` 使用相同快照语义，只限制 reader 的 logical range。
+`OpenRange` 使用相同快照语义，只限制 reader 的 logical range。`ObjectReader.Info` 返回打开时的元数据，并为每次调用复制用户 Options。
 
 ## 目录与 VFS
 
@@ -210,22 +248,29 @@ GC 流程：
 7. fully dead segment 到达删除延迟后删除文件并标记 DELETED
 ```
 
-segment pin 会保护正在被 reader 或 prepared write 复用的 segment。compaction 结果提交时会再次校验 source segment 和 chunk 位置，保证并发状态变化时迁移结果可回滚。
+segment pin 会保护 reader 和 prepared write 复用的 segment。compaction 提交前再次校验 source segment、chunk 位置和引用状态。准备阶段失败可以回滚；尝试元数据提交后的失败保留新 segment，由 WAL 回放确定引用，避免误删可能已经提交的数据。
 
-默认 GC 配置：
+`RunGC` 通过 GCOptions.Compact 选择是否整理 segment。本次运行的非零 SafetyWindow 和正数 CandidateConfirmCycles 覆盖 store 配置；负数 SafetyWindow 关闭本次安全等待窗口。后台 GC 会启用 compaction。默认值见[配置](#配置)。
 
-```text
-SafetyWindow: 24h
-CandidateConfirmCycles: 2
-SegmentDeleteDelay: 24h
-CompactGarbageRatio: 0.6
-```
+## 租约
 
-GC duration 字段中，`0` 表示使用默认值，小于 `0` 的值表示显式关闭对应等待窗口。测试或本地工具需要立即回收时可使用小于 `0` 的值。
+`OpenObjectWithLease(ctx, tenantID, path, opts)` 一次申请对象快照全部 segment 的独立租约，容量充足后统一登记，返回 reader 和第一个 segment 的 handle。同 segment 的多个 handle 互不覆盖。reader.Close 释放其所有租约，显式 `Release` 只释放对应 handle 且可重复调用，segment pin 仍保护打开的 reader。
+
+TTL 为 0 时使用默认 24h，最小 1min，最大 168h。Renew 对不存在/已释放的租约返回 `ErrLeaseNotFound`，对尚未清理的过期租约返回 `ErrLeaseExpired`；已释放或移除的 handle.ExpiresAt 返回零。`ExtendObjectLease` 续期 reader 的全部 segment 租约。
+
+opts 为 nil 时启用自动续期；显式 opts 的 AutoRenew 控制开关。读取时每隔 RenewInterval 同步更新一次内存租约，使用申请 TTL；默认间隔 TTL/3，显式间隔必须大于 0 且小于 TTL。续期随实际读取触发。MaxConcurrentLeases 按 handle 数量限制，满额时先清理过期记录。
+
+## 遍历与批量清理
+
+`WalkAll` / `WalkTenant` 使用一致性快照，将 `WalkResult{TenantID, Path, Inode, Depth}` 交给回调。租户根路径为空、深度为 0。租户遍历只复制对应子树，Options 与实时元数据隔离。回调按 Workers 并发执行，顺序不保证；返回 false 全局停止并返回 `context.Canceled`。
+
+`CleanupStore` 只删除普通文件，目录用于遍历；目录删除使用 `Remove` / `RemoveAll`。Filter 为 nil 时不选取文件。DryRun 仍执行相同筛选，但不写入。`CountStoreBeforeCleanup` 使用相同完整信息和筛选口径，返回匹配文件数量（files）。
+
+删除前在元数据锁内复核快照 inode ID 和 generation。对象已消失则跳过；被替换或修改则返回 `ErrConflict`，保留当前对象。单项错误交给 ErrorHandler，继续其余对象并最终返回首个执行错误。ProgressCallback 串行调用，processed/total 表示遍历条目数，current 为当前租户完整统计；回调 false 全局停止。Filter 和 ErrorHandler 可并发执行。
 
 ## 恢复与观测 API
 
-BlobFS 暴露薄 API，调用方可自行封装服务端、handler 和指标系统：
+Store 提供以下恢复与观测入口：
 
 ```go
 Health(ctx)
@@ -249,83 +294,63 @@ CheckStaging: data/staging 残留文件
 MaxIssues:    返回问题数量上限
 ```
 
-`Repair` 面向低风险动作，默认 dry-run；设置 `Apply: true` 后执行修改：
+`Repair` 预览或执行元数据和文件清理，默认 dry-run；设置 `Apply: true` 且 DryRun 为 false 后执行修改：
 
 ```text
 CleanStaging
 CleanOrphans
 ResetCompacting
 DegradeMissing
+ClearRefCountWarnings
 ```
 
-txlog 截断、manifest 重建、缺失 chunk 内容重建属于调用方显式恢复流程。异常退出留下的 `LOCK` 会保护 store 独占打开语义；确认 store 所有权后，调用 `RemoveStaleLock` 或 `RemoveFSStaleLock` 显式清理。
+文件清理与 COMPACTING 重置在调用方暂停写入和 GC、关闭写句柄后执行。`CheckObject` / `Scrub` 校验内容并将受损对象标记为 DEGRADED；调用方通过 `RepairObject` 提供完整替换内容，可用 BaseGeneration 检查对象版本。崩溃断尾的 txlog 截断在打开时自动完成，完整日志损坏则返回错误。异常退出留下的 `LOCK` 通过 `RemoveStaleLock` 或 `RemoveFSStaleLock` 显式清理，调用前需确认 store 所有权。
 
-后台 GC 在 Open 时自动启动（当 BackgroundGCInterval > 0 时），并与 store 生命周期绑定。`Close` 会先取消 store context，等待后台 GC 和已进入的操作结束，然后 checkpoint 并关闭 txlog。
+后台 GC 在 BackgroundGCInterval > 0 时随 Open 启动，默认关闭。`Close` 取消 store context，等待后台任务和已进入操作结束，关闭 reader/write session，再 checkpoint 并关闭日志；WAL 故障时跳过 checkpoint。正常关闭标记在 checkpoint 和残留文件清理成功后同步写入，下一次打开可靠移除该标记后才开放写入。标记仅用于跳过文件扫描，元数据始终完整校验。
 
 ## 配置
 
-```go
-type Config struct {
-    SegmentSize          int64
-    MaxFileSize          int64
-    MaxTenantLength      int
-    MaxPathLength        int
-    MaxComponentLength   int
-    MaxOpenWriteSessions int
-    AllowExecutableFiles bool
-    Compression          CompressionType
-    Checksum             ChecksumType
-    DedupScope           DedupScope
-    Chunking             ChunkingConfig
-    GC                   GCConfig
-}
+`Config`、`ChunkingConfig` 和 `GCConfig` 定义见 [config.go](./config.go)。`Config{}` 使用 `DefaultConfig`；数值零值应用默认值，布尔字段按传入值生效。
 
-type ChunkingConfig struct {
-    Algorithm string
-    MinSize   int
-    AvgSize   int
-    MaxSize   int
-}
-
-type GCConfig struct {
-    SafetyWindow           time.Duration
-    CandidateConfirmCycles int
-    SegmentDeleteDelay     time.Duration
-    CompactGarbageRatio    float64
-    BackgroundGCInterval   time.Duration
-}
-```
-
-默认值：
-
-```text
-SegmentSize: 256 MiB
-MaxFileSize: 1 TiB
-MaxTenantLength: 128
-MaxPathLength: 4096
-MaxComponentLength: 255
-MaxOpenWriteSessions: 1024
-Compression: zstd
-Checksum: crc32c
-DedupScope: tenant
-Chunking: FastCDC
-GC.SafetyWindow: 24h
-GC.CandidateConfirmCycles: 2
-GC.SegmentDeleteDelay: 24h
-GC.CompactGarbageRatio: 0.6
-GC.BackgroundGCInterval: 0 (disabled by default)
-```
+| 字段 | 默认值 | 约束或行为 |
+|---|---|---|
+| SegmentSize | 256 MiB | 正数；单条 chunk record 可超过目标 segment 大小 |
+| MaxFileSize | 1 TiB | 正数，限制逻辑文件大小 |
+| MaxTenantLength / MaxPathLength / MaxComponentLength | 128 / 4096 / 255 | 正数，单位为字节 |
+| MaxOpenWriteSessions | 1024 | 正数，限制打开的 VFS 写句柄 |
+| AllowExecutableFiles | false | 普通文件的执行位按此开关保留或清除 |
+| Compression / Checksum | zstd / crc32c | 当前支持的编码组合 |
+| DedupScope | tenant | tenant 或 global |
+| Chunking.Algorithm | FastCDC | 算法名忽略大小写 |
+| Chunking.MinSize / AvgSize / MaxSize | 512 KiB / 4 MiB / 16 MiB | 正整数，min ≤ avg ≤ max |
+| GC.SafetyWindow / SegmentDeleteDelay | 24h / 24h | 负数关闭对应等待窗口 |
+| GC.CandidateConfirmCycles | 2 | 正整数 |
+| GC.CompactGarbageRatio | 0.6 | 有限值，范围 (0, 1] |
+| GC.BackgroundGCInterval | 0 | 非负；正数启用后台 GC |
+| GC.DefaultLeaseTTL | 24h | 至少 1min；申请租约时上限为 168h |
+| GC.MaxConcurrentLeases | 10000 | 正整数，按独立租约数量计数 |
 
 ## 路径规则
 
-```text
-tenant_id 只能包含字母、数字、_、-、.
-object path 必须是相对路径
-path component 使用普通名称，保留 .、..、NUL 和绝对路径给系统语义
-rename 在同一 tenant 内执行
-文件写入目标是普通文件路径
-目录子项创建在目录路径下执行
-普通文件默认清除执行位
+- tenant ID 使用字母、数字、`_`、`-`、`.`，且为非空名称；`.` 和 `..` 是保留名称。
+- object path 为非空相对路径，反斜杠统一为 `/`。每个 component 为普通名称，空 component、`.`、`..` 和 NUL 返回路径错误。
+- rename 在同一 tenant 内执行。文件写入目标是普通文件路径，目录子项创建在目录路径下执行。
+- `TenantFS` 使用 `io/fs` 路径规则，`.` 表示租户根目录。
+
+## 性能边界与验证
+
+元数据常驻内存；checkpoint 在元数据写锁内执行，默认在 128 次提交或距上次 checkpoint 已过 30s 的提交中触发。每次 Put 独立封存 segment；VFS 非截断写入先复制原文件，提交仍重新处理整个文件。MaxFileSize 是逻辑上限，单次元数据事务仍受 64 MiB frame 上限约束。
+
+`benchmark_test.go` 覆盖小对象写入（内存/磁盘）、不同元数据规模 checkpoint 保存与加载、VFS 局部修改、租户快照和多 segment 租约打开。分片缓冲减少逐记录系统调用，租户快照的复制成本随该租户子树增长。运行：
+
+```sh
+go test -run '^$' -bench 'Benchmark(SmallObjectPut|Checkpoint|VFSPartialUpdate|WalkTenantSnapshot|LeasedObjectOpen)' -benchmem ./...
+make fmt lint test
+make race
+make cover
+make vet
 ```
 
-BlobFS 是本地库，stale lock 的所有权判定由调用方完成。删除 stale lock 前需确认 store 当前归属。
+模块最低版本为 Go 1.23.3。静态检查固定 golangci-lint v2.6.0，已验证 Go 1.25.3；可通过 `GOTOOLCHAIN=go1.25.3` 选择兼容工具链。
+
+恢复回归见 `checkpoint_test.go` / `transaction_recovery_test.go`，有限的故障交错与租约/清理/GC 混沌场景见 `recovery_chaos_test.go`。afero 后端故障注入验证恢复行为和 Sync 顺序，磁盘往返由现有生命周期、VFS 与可靠性测试覆盖。

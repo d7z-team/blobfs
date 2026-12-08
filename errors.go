@@ -29,8 +29,6 @@ var (
 )
 
 var (
-	errMetadataLogClosed = fs.ErrClosed
-	errManifestNotFound  = fs.ErrNotExist
 	errChunkNotReadable  = errors.New("chunk not readable")
 	errChunkHashMismatch = errors.New("chunk hash mismatch")
 )
@@ -45,10 +43,6 @@ func notExist(op, path string) error {
 
 func exists(op, path string) error {
 	return pathError(op, path, fs.ErrExist)
-}
-
-func invalidPath(op, path string) error {
-	return pathError(op, path, fs.ErrInvalid)
 }
 
 func contextError(ctx context.Context) error {

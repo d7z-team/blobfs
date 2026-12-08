@@ -5,11 +5,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"io/fs"
 	"os"
-	"time"
 )
 
 // PutResult describes the committed file record and manifest created or reused by Put.
@@ -25,54 +23,10 @@ type PutResult struct {
 	Generation   uint64
 }
 
+// RepairObjectOptions supplies replacement metadata and an optional generation check.
 type RepairObjectOptions struct {
 	BaseGeneration uint64
 	Options        map[string]string
-}
-
-type LeaseOptions struct {
-	TTL           time.Duration
-	Holder        string
-	AutoRenew     bool
-	RenewInterval time.Duration
-}
-
-type CleanupOptions struct {
-	Workers          int
-	BatchSize        int
-	Filter           func(*CleanupInfo) bool
-	ErrorHandler     func(error, *CleanupInfo)
-	ProgressCallback func(processed, total int64, current *TenantCount) bool
-	DryRun           bool
-}
-
-type CleanupInfo struct {
-	TenantID  string
-	Path      string
-	Inode     inodeRecord
-	Depth     int
-	Size      int64
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	State     string
-}
-
-// ObjectInfo describes an active file and its user metadata.
-type ObjectInfo struct {
-	FileID     string
-	TenantID   string
-	Path       string
-	Size       int64
-	FileHash   string
-	ManifestID string
-	State      string
-	Readable   bool
-	Writable   bool
-	Reason     string
-	Generation uint64
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
-	Options    map[string]string
 }
 
 type preparedObject struct {
@@ -100,23 +54,12 @@ type putCommitOptions struct {
 	options         map[string]string
 }
 
-type metadataCommitError struct {
-	err error
-}
-
-func (e metadataCommitError) Error() string {
-	return e.err.Error()
-}
-
-func (e metadataCommitError) Unwrap() error {
-	return e.err
-}
-
 // Put stores or replaces a file and records optional string metadata.
 func (s *Store) Put(ctx context.Context, tenantID, path string, input io.Reader, options map[string]string) (*PutResult, error) {
 	return s.putObject(ctx, tenantID, path, input, putCommitOptions{options: copyOptions(options)})
 }
 
+// RepairObject replaces a degraded file using caller-supplied content.
 func (s *Store) RepairObject(ctx context.Context, tenantID, path string, input io.Reader, opts RepairObjectOptions) (*PutResult, error) {
 	return s.putObject(ctx, tenantID, path, input, putCommitOptions{
 		baseGeneration:  opts.BaseGeneration,
@@ -132,6 +75,12 @@ func (s *Store) putObject(ctx context.Context, tenantID, path string, input io.R
 		return nil, err
 	}
 	defer s.endOp()
+	s.metaMu.RLock()
+	writeErr := s.metaWriteErr
+	s.metaMu.RUnlock()
+	if writeErr != nil {
+		return nil, writeErr
+	}
 	if input == nil {
 		return nil, ErrNilReader
 	}
@@ -179,7 +128,7 @@ func (s *Store) prepareObject(ctx context.Context, tenantID, path string, input 
 	}()
 	writer := &segmentBatchWriter{store: s}
 	defer writer.cleanup()
-	if err := s.streamChunks(ctx, input, fileHasher, func(offset int64, raw []byte) error {
+	if err := streamChunks(ctx, input, fileHasher, s.cfg.Chunking, func(offset int64, raw []byte) error {
 		if int64(len(raw))+prepared.size > s.cfg.MaxFileSize {
 			return ErrTooLarge
 		}
@@ -237,74 +186,6 @@ func (s *Store) prepareObject(ctx context.Context, tenantID, path string, input 
 	}
 	success = true
 	return prepared, nil
-}
-
-func (s *Store) streamChunks(ctx context.Context, input io.Reader, fileHasher hash.Hash, emit func(offset int64, raw []byte) error) error {
-	maxChunk := s.cfg.Chunking.MaxSize
-	if maxChunk <= 0 {
-		maxChunk = DefaultConfig().Chunking.MaxSize
-	}
-	minChunk := s.cfg.Chunking.MinSize
-	if minChunk <= 0 || minChunk > maxChunk {
-		minChunk = maxChunk
-	}
-	mask := uint64(nextPowerOfTwo(s.cfg.Chunking.AvgSize) - 1)
-	pending := make([]byte, 0, maxChunk+128*1024)
-	readBuf := make([]byte, 128*1024)
-	var offset int64
-	for {
-		if err := contextError(ctx); err != nil {
-			return err
-		}
-		n, readErr := input.Read(readBuf)
-		if n > 0 {
-			pending = append(pending, readBuf[:n]...)
-			for len(pending) >= maxChunk {
-				cut := findChunkCut(pending[:maxChunk], minChunk, maxChunk, mask)
-				raw := append([]byte(nil), pending[:cut]...)
-				fileHasher.Write(raw)
-				if err := emit(offset, raw); err != nil {
-					return err
-				}
-				offset += int64(len(raw))
-				copy(pending, pending[cut:])
-				pending = pending[:len(pending)-cut]
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return readErr
-		}
-	}
-	if len(pending) == 0 && offset == 0 {
-		fileHasher.Write(nil)
-		return emit(0, nil)
-	}
-	if len(pending) > 0 {
-		raw := append([]byte(nil), pending...)
-		fileHasher.Write(raw)
-		return emit(offset, raw)
-	}
-	return nil
-}
-
-func findChunkCut(buf []byte, minSize, maxSize int, mask uint64) int {
-	if len(buf) <= maxSize {
-		maxSize = len(buf)
-	}
-	if minSize > maxSize {
-		return maxSize
-	}
-	fp := uint64(0)
-	for i := 0; i < maxSize; i++ {
-		fp = (fp << 1) + gearTable[buf[i]]
-		if i+1 >= minSize && (fp&mask) == 0 {
-			return i + 1
-		}
-	}
-	return maxSize
 }
 
 func (s *Store) commitPreparedObject(ctx context.Context, prepared *preparedObject, opts putCommitOptions) (*PutResult, error) {
@@ -448,7 +329,7 @@ func (s *Store) commitPreparedObject(ctx context.Context, prepared *preparedObje
 	inode.ContentGeneration++
 	ops = append(ops, metaOp{Type: "put_inode", Inode: inode})
 	if err := s.commitMetaLocked(ops); err != nil {
-		return nil, metadataCommitError{err: err}
+		return nil, err
 	}
 	return &PutResult{
 		FileID:       inodeFileID(inode.InodeID),
@@ -471,70 +352,6 @@ func (s *Store) OpenObject(ctx context.Context, tenantID, path string) (*ObjectR
 	}
 	defer s.endOp()
 	return s.openReader(tenantID, path, 0, -1)
-}
-
-func (s *Store) OpenObjectWithLease(ctx context.Context, tenantID, path string, opts *LeaseOptions) (*ObjectReader, *LeaseHandle, error) {
-	if err := s.beginOp(ctx); err != nil {
-		return nil, nil, err
-	}
-	defer s.endOp()
-	if err := validateTenantID(tenantID, s.cfg); err != nil {
-		return nil, nil, pathError("open", tenantID, err)
-	}
-	path, err := normalizePath(path, s.cfg)
-	if err != nil {
-		return nil, nil, pathError("open", path, err)
-	}
-
-	reader, err := s.openReader(tenantID, path, 0, -1)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	holder := "object-reader"
-	requestedTTL := time.Duration(0)
-	autoRenew := true
-	if opts != nil {
-		if opts.Holder != "" {
-			holder = opts.Holder
-		}
-		requestedTTL = opts.TTL
-		if !opts.AutoRenew {
-			autoRenew = false
-		}
-	}
-
-	var handles []*LeaseHandle
-	for _, segID := range reader.pinnedSegments {
-		h, err := s.grantLease(segID, holder, requestedTTL)
-		if err != nil {
-			for _, h := range handles {
-				_ = h.Release(ctx)
-			}
-			reader.Close()
-			return nil, nil, err
-		}
-		h.autoRenew = autoRenew
-		handles = append(handles, h)
-	}
-	reader.leaseHandles = handles
-	return reader, handles[0], nil
-}
-
-func (s *Store) ExtendObjectLease(ctx context.Context, reader *ObjectReader, ttl time.Duration) error {
-	if err := s.beginOp(ctx); err != nil {
-		return err
-	}
-	defer s.endOp()
-	if reader == nil {
-		return errors.New("reader is nil")
-	}
-	for _, h := range reader.leaseHandles {
-		if err := h.Renew(ctx, ttl); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // OpenRange opens a reader limited to [offset, offset+length). If length extends

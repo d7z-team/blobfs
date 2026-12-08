@@ -64,7 +64,7 @@ func (t tenantFS) fullPath(op, name string) (string, error) {
 		return t.tenantID, nil
 	}
 	if !fs.ValidPath(name) {
-		return "", invalidPath(op, name)
+		return "", pathError(op, name, fs.ErrInvalid)
 	}
 	return path.Join(t.tenantID, name), nil
 }

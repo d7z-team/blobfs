@@ -168,7 +168,7 @@ type Issue struct {
 	Repairable bool
 }
 
-// RepairOptions controls low-risk repair actions.
+// RepairOptions selects recovery actions and whether to apply them.
 type RepairOptions struct {
 	DryRun bool
 	// Apply must be true to execute actions. Without Apply, Repair only returns a dry-run plan.
@@ -241,18 +241,21 @@ func (s *Store) Health(ctx context.Context) (*HealthReport, error) {
 		return nil, err
 	}
 	report := &HealthReport{State: HealthOK, Readable: true, Writable: true, GeneratedAt: time.Now()}
-	if s.isClosed() {
+	select {
+	case <-s.closed:
 		report.State = HealthClosed
 		report.Readable = false
 		report.Writable = false
 		report.Checks = append(report.Checks, HealthCheck{Name: "store_open", OK: false, Message: "store is closed"})
 		return report, nil
+	default:
 	}
 	report.Checks = append(report.Checks, HealthCheck{Name: "store_open", OK: true, Message: "store is open"})
 	s.metaMu.RLock()
 	metaLoaded := s.meta != nil
-	txlogOK := s.metaLog != nil
+	txlogOK := s.metaLog != nil && s.metaWriteErr == nil
 	checkpointOK := s.lastCheckpointErr == nil
+	hasRefCountWarnings := len(s.refCountWarnings) > 0
 	checkpointMessage := "checkpoint is healthy"
 	if s.lastCheckpointErr != nil {
 		checkpointMessage = s.lastCheckpointErr.Error()
@@ -309,18 +312,17 @@ func (s *Store) Health(ctx context.Context) (*HealthReport, error) {
 		OK:      len(replayWarnings) == 0,
 		Message: healthMessage(len(replayWarnings) == 0, "metadata log replay was clean", metadataReplayWarningMessage(replayWarnings)),
 	})
-	txlogDirOK := s.pathAccessible(metaTxLogDir(s.metaDir))
+	txlogDirOK := s.pathIsDirectory(metaTxLogDir(s.metaDir))
 	report.Checks = append(report.Checks, HealthCheck{Name: "txlog_dir_available", OK: txlogDirOK, Message: healthMessage(txlogDirOK, "metadata log directory is accessible", "metadata log directory is not accessible")})
-	segmentsOK := s.pathAccessible(s.segmentsDir)
+	segmentsOK := s.pathIsDirectory(s.segmentsDir)
 	report.Checks = append(report.Checks, HealthCheck{Name: "segments_dir_available", OK: segmentsOK, Message: healthMessage(segmentsOK, "segments directory is accessible", "segments directory is not accessible")})
-	stagingOK := s.pathAccessible(s.stagingDir)
+	stagingOK := s.pathIsDirectory(s.stagingDir)
 	report.Checks = append(report.Checks, HealthCheck{Name: "staging_dir_available", OK: stagingOK, Message: healthMessage(stagingOK, "staging directory is accessible", "staging directory is not accessible")})
 	report.Checks = append(report.Checks,
 		HealthCheck{Name: "no_missing_chunks", OK: !hasMissingChunks, Message: healthMessage(!hasMissingChunks, "no missing chunks", "missing chunks exist")},
 		HealthCheck{Name: "no_missing_segments", OK: !hasMissingSegments, Message: healthMessage(!hasMissingSegments, "no missing segments", "missing segments exist")},
 		HealthCheck{Name: "no_compacting_segments", OK: !hasCompactingSegments, Message: healthMessage(!hasCompactingSegments, "no compacting segments", "compacting segments exist")},
 	)
-	hasRefCountWarnings := s.refCountWarningCount() > 0
 	report.Checks = append(report.Checks, HealthCheck{Name: "refcount_integrity", OK: !hasRefCountWarnings, Message: healthMessage(!hasRefCountWarnings, "refcounts are consistent", "refcount inconsistencies detected")})
 	report.DegradedObjects = degradedObjects
 	for tenantID := range degradedTenants {
@@ -456,7 +458,6 @@ func (s *Store) Diagnose(ctx context.Context, opts DiagnoseOptions) (*DiagnoseRe
 			Repairable: false,
 		})
 	}
-	s.diagMu.Lock()
 	for _, msg := range s.refCountWarnings {
 		addIssue(Issue{
 			Kind:       IssueRefCountWarning,
@@ -465,7 +466,6 @@ func (s *Store) Diagnose(ctx context.Context, opts DiagnoseOptions) (*DiagnoseRe
 			Repairable: true,
 		})
 	}
-	s.diagMu.Unlock()
 	referencedPaths := s.referencedSegmentPathsLocked()
 	chunksBySegment := map[string]int{}
 	segments := make([]segmentRecord, 0, len(s.meta.Segments))
@@ -572,7 +572,9 @@ func metadataReplayWarningMessage(warnings []metadataReplayWarning) string {
 	return msg
 }
 
-// Repair applies or previews low-risk recovery actions selected by RepairOptions.
+// Repair applies or previews recovery actions selected by RepairOptions.
+// File cleanup and compacting resets require the caller to pause writes and GC
+// and close write handles for the duration of the operation.
 func (s *Store) Repair(ctx context.Context, opts RepairOptions) (*RepairReport, error) {
 	if err := s.beginOp(ctx); err != nil {
 		return nil, err
@@ -643,16 +645,7 @@ func (s *Store) Repair(ctx context.Context, opts RepairOptions) (*RepairReport, 
 	return report, nil
 }
 
-func (s *Store) isClosed() bool {
-	select {
-	case <-s.closed:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *Store) pathAccessible(path string) bool {
+func (s *Store) pathIsDirectory(path string) bool {
 	info, err := s.fs.Stat(path)
 	return err == nil && info.IsDir()
 }
@@ -662,6 +655,23 @@ func healthMessage(ok bool, okMessage, badMessage string) string {
 		return okMessage
 	}
 	return badMessage
+}
+
+// cleanupStagingAndOrphans runs during exclusive startup or shutdown.
+func (s *Store) cleanupStagingAndOrphans() error {
+	ctx := context.Background()
+	if err := s.walkFiles(ctx, s.stagingDir, s.fs.Remove); err != nil {
+		return err
+	}
+	s.metaMu.RLock()
+	referenced := s.referencedSegmentPathsLocked()
+	s.metaMu.RUnlock()
+	return s.walkFiles(ctx, s.segmentsDir, func(path string) error {
+		if referenced[path] {
+			return nil
+		}
+		return s.fs.Remove(path)
+	})
 }
 
 func (s *Store) referencedSegmentPathsLocked() map[string]bool {
@@ -765,4 +775,29 @@ func (s *Store) repairMissingSegments(ctx context.Context, dryRun bool, addActio
 	}
 	s.degradeIssuesLocked(issues, nowUnix(), &ops)
 	return s.commitMetaLocked(ops)
+}
+
+// GetRefCountWarnings returns a snapshot of all recorded refcount warnings.
+func (s *Store) GetRefCountWarnings(ctx context.Context) ([]string, error) {
+	if err := s.beginOp(ctx); err != nil {
+		return nil, err
+	}
+	defer s.endOp()
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	warnings := make([]string, len(s.refCountWarnings))
+	copy(warnings, s.refCountWarnings)
+	return warnings, nil
+}
+
+// ClearRefCountWarnings clears all recorded refcount warnings.
+func (s *Store) ClearRefCountWarnings(ctx context.Context) error {
+	if err := s.beginOp(ctx); err != nil {
+		return err
+	}
+	defer s.endOp()
+	s.metaMu.Lock()
+	s.refCountWarnings = s.refCountWarnings[:0]
+	s.metaMu.Unlock()
+	return nil
 }

@@ -5,8 +5,28 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	pathpkg "path"
+	"strings"
 	"time"
 )
+
+// ObjectInfo describes a file snapshot, including its state and user metadata.
+type ObjectInfo struct {
+	FileID     string
+	TenantID   string
+	Path       string
+	Size       int64
+	FileHash   string
+	ManifestID string
+	State      string
+	Readable   bool
+	Writable   bool
+	Reason     string
+	Generation uint64
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	Options    map[string]string
+}
 
 // StatObject returns metadata for an active file object without opening its content.
 func (s *Store) StatObject(ctx context.Context, tenantID, path string) (*ObjectInfo, error) {
@@ -72,6 +92,10 @@ func (s *Store) UpdateMetadata(ctx context.Context, tenantID, path string, optio
 
 // DeleteObject removes one active file from the namespace and releases its references.
 func (s *Store) DeleteObject(ctx context.Context, tenantID, path string) error {
+	return s.deleteObject(ctx, tenantID, path, nil)
+}
+
+func (s *Store) deleteObject(ctx context.Context, tenantID, path string, expected *inodeRecord) error {
 	if err := s.beginOp(ctx); err != nil {
 		return err
 	}
@@ -91,6 +115,9 @@ func (s *Store) DeleteObject(ctx context.Context, tenantID, path string) error {
 	}
 	if inode.Kind != fileKindFile {
 		return pathError("delete", path, ErrIsDir)
+	}
+	if expected != nil && (inode.InodeID != expected.InodeID || inode.Generation != expected.Generation) {
+		return pathError("delete", path, ErrConflict)
 	}
 	parentID, name, err := s.resolveParentLocked(tenantID, path)
 	if err != nil {
@@ -141,6 +168,68 @@ func (s *Store) DeleteTenant(ctx context.Context, tenantID string) error {
 		{Type: "del_tenant", TenantID: tenantID},
 		{Type: "put_inode", Inode: next},
 	})
+}
+
+func (s *Store) nextInodeIDLocked() uint64 {
+	id := s.meta.NextInodeID
+	s.meta.NextInodeID++
+	return id
+}
+
+func (s *Store) visibleInodeLocked(id uint64) *inodeRecord {
+	inode := s.meta.Inodes[id]
+	if inode == nil || !inodeVisibleState(inode.State) {
+		return nil
+	}
+	return inode
+}
+
+func (s *Store) resolvePathLocked(tenantID, path string) (*inodeRecord, error) {
+	rootID := s.meta.Tenants[tenantID]
+	if rootID == 0 {
+		return nil, fs.ErrNotExist
+	}
+	current := s.visibleInodeLocked(rootID)
+	if current == nil {
+		return nil, fs.ErrNotExist
+	}
+	if path == "" {
+		return current, nil
+	}
+	for _, name := range strings.Split(path, "/") {
+		if current.Kind != fileKindDir {
+			return nil, ErrNotDir
+		}
+		childID := s.meta.DirEntries[current.InodeID][name]
+		if childID == 0 {
+			return nil, fs.ErrNotExist
+		}
+		current = s.visibleInodeLocked(childID)
+		if current == nil {
+			return nil, fs.ErrNotExist
+		}
+	}
+	return current, nil
+}
+
+func (s *Store) resolveParentLocked(tenantID, path string) (uint64, string, error) {
+	parent, name := pathpkg.Split(path)
+	parent = strings.TrimSuffix(parent, "/")
+	rootID := s.meta.Tenants[tenantID]
+	if rootID == 0 {
+		return 0, "", fs.ErrNotExist
+	}
+	if parent == "" {
+		return rootID, name, nil
+	}
+	inode, err := s.resolvePathLocked(tenantID, parent)
+	if err != nil {
+		return 0, "", err
+	}
+	if inode.Kind != fileKindDir {
+		return 0, "", ErrNotDir
+	}
+	return inode.InodeID, name, nil
 }
 
 func (s *Store) ensureTenantRoot(tenantID string) error {

@@ -1,6 +1,7 @@
 package blobfs
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -21,6 +22,11 @@ func TestOpenRejectsUnsupportedConfig(t *testing.T) {
 		name string
 		edit func(*Config)
 	}{
+		{name: "lease TTL", edit: func(cfg *Config) { cfg.GC.DefaultLeaseTTL = time.Second }},
+		{name: "lease limit", edit: func(cfg *Config) { cfg.GC.MaxConcurrentLeases = -1 }},
+		{name: "chunk buffer overflow", edit: func(cfg *Config) {
+			cfg.Chunking = ChunkingConfig{Algorithm: "FastCDC", MinSize: 1, AvgSize: math.MaxInt, MaxSize: math.MaxInt}
+		}},
 		{name: "compression", edit: func(cfg *Config) { cfg.Compression = "gzip" }},
 		{name: "checksum", edit: func(cfg *Config) { cfg.Checksum = "sha256" }},
 		{name: "dedup scope", edit: func(cfg *Config) { cfg.DedupScope = "all" }},
@@ -29,6 +35,7 @@ func TestOpenRejectsUnsupportedConfig(t *testing.T) {
 		{name: "chunk sizes", edit: func(cfg *Config) { cfg.Chunking.MinSize = cfg.Chunking.MaxSize + 1 }},
 		{name: "gc cycles", edit: func(cfg *Config) { cfg.GC.CandidateConfirmCycles = -1 }},
 		{name: "compact ratio", edit: func(cfg *Config) { cfg.GC.CompactGarbageRatio = 2 }},
+		{name: "NaN compact ratio", edit: func(cfg *Config) { cfg.GC.CompactGarbageRatio = math.NaN() }},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -56,6 +63,9 @@ func TestOpenNormalizesPartialGCConfig(t *testing.T) {
 	}
 	if store.cfg.GC.SegmentDeleteDelay != DefaultConfig().GC.SegmentDeleteDelay {
 		t.Fatalf("segment delete delay = %s", store.cfg.GC.SegmentDeleteDelay)
+	}
+	if store.cfg.GC.DefaultLeaseTTL != DefaultConfig().GC.DefaultLeaseTTL || store.cfg.GC.MaxConcurrentLeases != DefaultConfig().GC.MaxConcurrentLeases {
+		t.Fatalf("lease defaults: %+v", store.cfg.GC)
 	}
 }
 

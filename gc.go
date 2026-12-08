@@ -48,12 +48,6 @@ type GCResult struct {
 	BytesMadeGarbage  int64
 }
 
-// Lock ordering conventions:
-//   metaMu → leaseMu → pinMu
-//
-// metaMu must be acquired before leaseMu or pinMu. leaseMu and pinMu may be
-// acquired independently (without metaMu). Do not hold leaseMu when acquiring metaMu.
-
 // RunGC marks unreferenced chunks, optionally compacts fragmented segments, and
 // deletes fully dead segments without holding metadata locks during filesystem IO.
 func (s *Store) RunGC(ctx context.Context, opts GCOptions) (*GCResult, error) {
@@ -130,7 +124,8 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 		}
 		deleted, err := s.commitCompactionResults(compacted, result, now, segmentDeleteCutoff)
 		if err != nil {
-			err = errors.Join(err, s.removeCompactedSegments(compacted), s.rollbackCompaction(compactCandidates))
+			// The WAL may already reference these files, even when Sync failed.
+			// Recovery decides which files are live; never remove them here.
 			return result, errors.Join(err, s.recordGCRun(epoch, "FAILED", startedAt, safetyCutoff, err.Error()))
 		}
 		removeSegments = append(removeSegments, deleted...)
@@ -242,7 +237,7 @@ func (s *Store) collectSegmentWorkLocked(segmentDeleteCutoff int64, compact bool
 	var deadSegments []segmentRecord
 	for _, stat := range stats {
 		seg := stat.Segment
-		if s.getActiveLease(seg.SegmentID) != nil {
+		if s.hasActiveLease(seg.SegmentID) {
 			continue
 		}
 		pinned := s.segmentPinned(seg.SegmentID)
@@ -418,7 +413,7 @@ func (s *Store) commitCompactionResults(results []compactResult, gcResult *GCRes
 		nextSource := *source
 		nextSource.State = segmentStateSealed
 		nextSource.CompactedAt = now
-		if !s.segmentPinned(source.SegmentID) && s.getActiveLease(source.SegmentID) == nil && nextSource.CompactedAt <= segmentDeleteCutoff {
+		if !s.segmentPinned(source.SegmentID) && !s.hasActiveLease(source.SegmentID) && nextSource.CompactedAt <= segmentDeleteCutoff {
 			deleteSegments = append(deleteSegments, *source)
 		}
 		ops = append(ops, metaOp{Type: "put_segment", Segment: &nextSource})
@@ -475,7 +470,7 @@ func (s *Store) segmentSafeToDelete(segmentID string) bool {
 	if s.segmentPinned(segmentID) {
 		return false
 	}
-	if s.getActiveLease(segmentID) != nil {
+	if s.hasActiveLease(segmentID) {
 		return false
 	}
 	return true
@@ -488,7 +483,7 @@ func (s *Store) collectUnreachableInodesLocked(now int64, ops *[]metaOp) {
 		if rootID == 0 {
 			continue
 		}
-		walkDirBFSCollectLocked(s.meta, rootID, reachable)
+		collectReachableInodesLocked(s.meta, rootID, reachable)
 	}
 
 	manifestRecords := map[string]*manifestRecord{}

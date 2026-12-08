@@ -2,6 +2,7 @@ package blobfs
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -80,8 +81,8 @@ func TestReplayMetaLogRejectsBadChecksum(t *testing.T) {
 		t.Fatalf("write payload: %v", err)
 	}
 	_ = log.Close()
-	if _, err := replayMetaLog(fsys, logPath, newMetadata()); err == nil {
-		t.Fatal("bad checksum should fail replay")
+	if _, err := replayMetaLog(fsys, logPath, newMetadata()); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("bad checksum must report corruption: %v", err)
 	}
 }
 
@@ -114,37 +115,13 @@ func TestGCHistoryKeepsTotalAndBoundsRecentRuns(t *testing.T) {
 	}
 }
 
-func TestSscanfSegmentIDReturnsErrorOnNonNumericID(t *testing.T) {
-	var seq int64
-	n, err := sscanfSegmentID("not-a-number", &seq)
-	if err == nil {
-		t.Fatal("expected error for non-numeric segment ID")
-	}
-	if n != 0 {
-		t.Fatalf("sscanf returned n=%d, want 0", n)
-	}
-	if seq != 0 {
-		t.Fatalf("seq=%d, want 0 on parse failure", seq)
-	}
-}
-
-func TestRecomputeMetaCountersSkipsUnparseableSegmentID(t *testing.T) {
+func TestRecomputeMetaCountersUsesCompleteSegmentIDs(t *testing.T) {
 	meta := newMetadata()
-	meta.Segments["0000000000000100"] = &segmentRecord{SegmentID: "0000000000000100", State: segmentStateSealed}
-	recomputeMetaCounters(meta)
-	if meta.NextSegmentSeq != 101 {
-		t.Fatalf("NextSegmentSeq=%d after valid segment, want 101", meta.NextSegmentSeq)
+	for _, id := range []string{"0000000000000017", "999suffix", "corrupt", "999999999999999999999", ""} {
+		meta.Segments[id] = &segmentRecord{SegmentID: id, State: segmentStateSealed}
 	}
-
-	meta.Segments["corrupted"] = &segmentRecord{SegmentID: "corrupted", State: segmentStateSealed}
 	recomputeMetaCounters(meta)
-	if meta.NextSegmentSeq != 101 {
-		t.Fatalf("NextSegmentSeq=%d after corrupted segment, want 101 (should be skipped)", meta.NextSegmentSeq)
-	}
-
-	var seq int64
-	_, err := sscanfSegmentID("corrupted", &seq)
-	if err == nil {
-		t.Fatal("sscanfSegmentID should return error for 'corrupted'")
+	if meta.NextSegmentSeq != 18 {
+		t.Fatalf("NextSegmentSeq=%d, want 18", meta.NextSegmentSeq)
 	}
 }

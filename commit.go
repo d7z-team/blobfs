@@ -2,6 +2,13 @@ package blobfs
 
 import "fmt"
 
+func appendRefCountWarning(warnings *[]string, message string) {
+	if len(*warnings) >= maxRefCountWarnings {
+		*warnings = (*warnings)[1:]
+	}
+	*warnings = append(*warnings, message)
+}
+
 func addManifestRefDelta(manifest *manifestRecord, delta int, manifestDeltas, chunkDeltas map[string]int) {
 	if manifest == nil || delta == 0 {
 		return
@@ -62,7 +69,7 @@ func appendRefDeltaOpsLocked(meta *metadata, ops *[]metaOp, manifestRecords map[
 		next.RefCount += delta
 		if next.RefCount < 0 {
 			if refCountWarnings != nil {
-				*refCountWarnings = append(*refCountWarnings, fmt.Sprintf(
+				appendRefCountWarning(refCountWarnings, fmt.Sprintf(
 					"chunk %s refcount went negative (delta=%d, was=%d)",
 					chunkID, delta, chunk.RefCount))
 			}

@@ -1,24 +1,49 @@
 package blobfs
 
 import (
-	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/spf13/afero"
 )
 
-func (s *Store) commitMetaLocked(ops []metaOp) error {
+type metadataCommitError struct {
+	err error
+}
+
+func (e metadataCommitError) Error() string {
+	return e.err.Error()
+}
+
+func (e metadataCommitError) Unwrap() error {
+	return e.err
+}
+
+func (s *Store) commitMetaLocked(ops []metaOp) (err error) {
+	attempted := false
+	defer func() {
+		if err != nil && attempted {
+			err = metadataCommitError{err: err}
+		}
+	}()
+	if s.metaWriteErr != nil {
+		return s.metaWriteErr
+	}
 	if len(ops) == 0 {
 		return nil
 	}
 	txid := s.meta.TxID + 1
 	tx := metaTx{TxID: txid, Ops: ops}
+	attempted = true
 	if err := writeMetaTx(s.metaLog, tx); err != nil {
+		if errors.Is(err, ErrTooLarge) {
+			attempted = false
+		} else {
+			s.metaWriteErr = err
+		}
 		return err
 	}
 	for _, op := range tx.Ops {
@@ -34,7 +59,7 @@ func (s *Store) commitMetaLocked(ops []metaOp) error {
 	}
 	s.lastCheckpointErr = nil
 	if s.commitsSinceCheckpoint >= metaCheckpointInterval ||
-		(time.Since(s.lastCheckpointTime) >= metaCheckpointTimeMin && s.commitsSinceCheckpoint > 0) {
+		(time.Since(s.lastCheckpointTime) >= metaCheckpointMaxAge && s.commitsSinceCheckpoint > 0) {
 		if err := s.checkpointMetaLocked(); err != nil {
 			return err
 		}
@@ -43,8 +68,11 @@ func (s *Store) commitMetaLocked(ops []metaOp) error {
 }
 
 func (s *Store) checkpointMetaLocked() error {
+	if s.metaWriteErr != nil {
+		return s.metaWriteErr
+	}
 	if s.metaLog == nil {
-		return errMetadataLogClosed
+		return fs.ErrClosed
 	}
 	compactMetadata(s.meta)
 	if err := saveCheckpoint(s.fs, s.metaDir, s.meta); err != nil {
@@ -62,9 +90,16 @@ func (s *Store) checkpointMetaLocked() error {
 		s.lastCheckpointErr = err
 		return err
 	}
+	if err := syncDir(s.fs, metaTxLogDir(s.metaDir)); err != nil {
+		_ = newLog.Close()
+		s.lastCheckpointErr = err
+		return err
+	}
 	if err := saveSuperBlock(s.fs, s.metaDir, s.meta.TxID, newName); err != nil {
 		_ = newLog.Close()
-		_ = s.fs.Remove(filepath.Join(metaTxLogDir(s.metaDir), newName))
+		// Rename may have succeeded before its directory Sync failed.
+		// Keep both generations and stop writes until Open resolves the pointer.
+		s.metaWriteErr = err
 		s.lastCheckpointErr = err
 		return err
 	}
@@ -75,9 +110,6 @@ func (s *Store) checkpointMetaLocked() error {
 	s.commitsSinceCheckpoint = 0
 	s.lastCheckpointTime = time.Now()
 	s.lastCheckpointErr = nil
-	s.diagMu.Lock()
-	s.refCountWarnings = s.refCountWarnings[:0]
-	s.diagMu.Unlock()
 	var cleanupErr error
 	if oldLog != nil {
 		cleanupErr = errors.Join(cleanupErr, oldLog.Close())
@@ -109,135 +141,4 @@ func (s *Store) createMetaLogGenerationLocked(startName string) (afero.File, str
 		return file, name, err
 	}
 	return nil, "", errors.New("create metadata log generation: exhausted attempts")
-}
-
-func (s *Store) nextInodeIDLocked() uint64 {
-	id := s.meta.NextInodeID
-	s.meta.NextInodeID++
-	return id
-}
-
-func (s *Store) visibleInodeLocked(id uint64) *inodeRecord {
-	inode := s.meta.Inodes[id]
-	if inode == nil || !inodeVisibleState(inode.State) {
-		return nil
-	}
-	return inode
-}
-
-func (s *Store) resolvePathLocked(tenantID, path string) (*inodeRecord, error) {
-	rootID := s.meta.Tenants[tenantID]
-	if rootID == 0 {
-		return nil, fs.ErrNotExist
-	}
-	current := s.visibleInodeLocked(rootID)
-	if current == nil {
-		return nil, fs.ErrNotExist
-	}
-	if path == "" {
-		return current, nil
-	}
-	for _, name := range strings.Split(path, "/") {
-		if current.Kind != fileKindDir {
-			return nil, ErrNotDir
-		}
-		childID := s.meta.DirEntries[current.InodeID][name]
-		if childID == 0 {
-			return nil, fs.ErrNotExist
-		}
-		current = s.visibleInodeLocked(childID)
-		if current == nil {
-			return nil, fs.ErrNotExist
-		}
-	}
-	return current, nil
-}
-
-func (s *Store) resolveParentLocked(tenantID, path string) (uint64, string, error) {
-	parent := parentPath(path)
-	name := pathBase(path)
-	rootID := s.meta.Tenants[tenantID]
-	if rootID == 0 {
-		return 0, "", fs.ErrNotExist
-	}
-	if parent == "" {
-		return rootID, name, nil
-	}
-	inode, err := s.resolvePathLocked(tenantID, parent)
-	if err != nil {
-		return 0, "", err
-	}
-	if inode.Kind != fileKindDir {
-		return 0, "", ErrNotDir
-	}
-	return inode.InodeID, name, nil
-}
-
-func (s *Store) cleanupStagingAndOrphans() error {
-	if err := afero.Walk(s.fs, s.stagingDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() {
-			return err
-		}
-		return s.fs.Remove(path)
-	}); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	referenced := map[string]bool{}
-	for _, seg := range s.meta.Segments {
-		if seg == nil {
-			continue
-		}
-		if seg.State != segmentStateDeleted {
-			referenced[s.segmentPath(seg)] = true
-		}
-	}
-	return afero.Walk(s.fs, s.segmentsDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() {
-			return err
-		}
-		if !referenced[path] {
-			return s.fs.Remove(path)
-		}
-		return nil
-	})
-}
-
-func (s *Store) recordRefCountWarning(msg string) {
-	s.diagMu.Lock()
-	if len(s.refCountWarnings) >= maxRefCountWarnings {
-		s.refCountWarnings = s.refCountWarnings[1:]
-	}
-	s.refCountWarnings = append(s.refCountWarnings, msg)
-	s.diagMu.Unlock()
-}
-
-func (s *Store) refCountWarningCount() int {
-	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
-	return len(s.refCountWarnings)
-}
-
-// GetRefCountWarnings returns a snapshot of all recorded refcount warnings.
-func (s *Store) GetRefCountWarnings(ctx context.Context) ([]string, error) {
-	if err := s.beginOp(ctx); err != nil {
-		return nil, err
-	}
-	defer s.endOp()
-	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
-	warnings := make([]string, len(s.refCountWarnings))
-	copy(warnings, s.refCountWarnings)
-	return warnings, nil
-}
-
-// ClearRefCountWarnings clears all recorded refcount warnings.
-func (s *Store) ClearRefCountWarnings(ctx context.Context) error {
-	if err := s.beginOp(ctx); err != nil {
-		return err
-	}
-	defer s.endOp()
-	s.diagMu.Lock()
-	s.refCountWarnings = s.refCountWarnings[:0]
-	s.diagMu.Unlock()
-	return nil
 }

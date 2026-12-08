@@ -20,11 +20,11 @@ func walkTimeoutContext(t *testing.T, d time.Duration) context.Context {
 	return ctx
 }
 
-func collectWalkAll(t *testing.T, store *Store, opts *WalkOptions) []walkResult {
+func collectWalkAll(t *testing.T, store *Store, opts *WalkOptions) []WalkResult {
 	t.Helper()
-	results := make([]walkResult, 0)
+	results := make([]WalkResult, 0)
 	var mu sync.Mutex
-	err := store.WalkAll(testContext(t), func(result walkResult) bool {
+	err := store.WalkAll(testContext(t), func(result WalkResult) bool {
 		mu.Lock()
 		results = append(results, result)
 		mu.Unlock()
@@ -36,11 +36,11 @@ func collectWalkAll(t *testing.T, store *Store, opts *WalkOptions) []walkResult 
 	return results
 }
 
-func collectWalkTenant(t *testing.T, store *Store, tenantID string, opts *WalkOptions) []walkResult {
+func collectWalkTenant(t *testing.T, store *Store, tenantID string, opts *WalkOptions) []WalkResult {
 	t.Helper()
-	results := make([]walkResult, 0)
+	results := make([]WalkResult, 0)
 	var mu sync.Mutex
-	err := store.WalkTenant(testContext(t), tenantID, func(result walkResult) bool {
+	err := store.WalkTenant(testContext(t), tenantID, func(result WalkResult) bool {
 		mu.Lock()
 		results = append(results, result)
 		mu.Unlock()
@@ -239,7 +239,7 @@ func TestWalkAllCanceledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := store.WalkAll(ctx, func(result walkResult) bool { return true }, nil)
+	err := store.WalkAll(ctx, func(result WalkResult) bool { return true }, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled error, got %v", err)
 	}
@@ -255,7 +255,7 @@ func TestWalkAllStopsEarlySingleWorker(t *testing.T) {
 	}
 
 	seen := 0
-	err := store.WalkAll(testContext(t), func(result walkResult) bool {
+	err := store.WalkAll(testContext(t), func(result WalkResult) bool {
 		seen++
 		return seen < 5
 	}, &WalkOptions{Workers: 1, BatchSize: 4})
@@ -277,7 +277,7 @@ func TestWalkAllDeadlineExceeded(t *testing.T) {
 	}
 
 	ctx := walkTimeoutContext(t, 40*time.Millisecond)
-	err := store.WalkAll(ctx, func(result walkResult) bool {
+	err := store.WalkAll(ctx, func(result WalkResult) bool {
 		time.Sleep(15 * time.Millisecond)
 		return true
 	}, &WalkOptions{Workers: 1, BatchSize: 1})
@@ -305,7 +305,7 @@ func TestWalkAndCountHandleCycles(t *testing.T) {
 	walkCtx := walkTimeoutContext(t, 200*time.Millisecond)
 	seen := map[uint64]int{}
 	var seenMu sync.Mutex
-	err = store.WalkAll(walkCtx, func(result walkResult) bool {
+	err = store.WalkAll(walkCtx, func(result WalkResult) bool {
 		seenMu.Lock()
 		seen[result.Inode.InodeID]++
 		seenMu.Unlock()
@@ -346,7 +346,7 @@ func TestWalkAllConcurrentWithWrites(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for ctx.Err() == nil {
-			err := store.WalkAll(ctx, func(result walkResult) bool { return true }, &WalkOptions{Workers: 4, BatchSize: 16})
+			err := store.WalkAll(ctx, func(result WalkResult) bool { return true }, &WalkOptions{Workers: 4, BatchSize: 16})
 			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				errCh <- err
 				return
@@ -408,7 +408,7 @@ func TestWalkTenantConcurrentWithDeleteTenant(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for ctx.Err() == nil {
-			err := store.WalkTenant(ctx, "tenant-a", func(result walkResult) bool { return true }, &WalkOptions{Workers: 2, BatchSize: 8})
+			err := store.WalkTenant(ctx, "tenant-a", func(result WalkResult) bool { return true }, &WalkOptions{Workers: 2, BatchSize: 8})
 			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				errCh <- err
 				return
@@ -485,5 +485,33 @@ func TestLeaseAndCleanupSmoke(t *testing.T) {
 	}
 	if counts["tenant-a"].TotalFiles != 1 {
 		t.Fatalf("expected 1 file after delete, got %d", counts["tenant-a"].TotalFiles)
+	}
+}
+
+func TestWalkSnapshotScopesAndCopiesTenantData(t *testing.T) {
+	store := openTestStore(t)
+	putTestBytes(t, store, "tenant-a", "file", []byte("a"))
+	putTestBytes(t, store, "tenant-b", "file", []byte("b"))
+	snapshot, err := store.takeWalkSnapshot(testContext(t), "tenant-a", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.entries) != 2 || len(snapshot.counts) != 1 {
+		t.Fatalf("copied unrelated tenants: %+v", snapshot.counts)
+	}
+	for _, entry := range snapshot.entries {
+		if entry.Inode.Kind == fileKindFile {
+			entry.Inode.Options["kind"] = "modified"
+		}
+	}
+	info, err := store.StatObject(testContext(t), "tenant-a", "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Options["kind"] != "test" {
+		t.Fatal("snapshot mutation reached live metadata")
+	}
+	if err := store.WalkAll(testContext(t), nil, nil); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("nil callback: %v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"sort"
 	"strings"
@@ -77,13 +78,6 @@ func (s *Store) CheckObject(ctx context.Context, tenantID, path string) (*CheckR
 		return nil, err
 	}
 	defer s.endOp()
-	return s.checkObject(ctx, tenantID, path)
-}
-
-func (s *Store) checkObject(ctx context.Context, tenantID, path string) (*CheckResult, error) {
-	if err := contextError(ctx); err != nil {
-		return nil, err
-	}
 	if err := validateTenantID(tenantID, s.cfg); err != nil {
 		return nil, pathError("check", tenantID, err)
 	}
@@ -154,7 +148,7 @@ func (s *Store) checkSnapshots(tenantID, path string) ([]chunkCheckSnapshot, str
 	}
 	manifest := s.meta.Manifests[inode.ManifestID]
 	if manifest == nil {
-		return nil, "", 0, "", nil, errManifestNotFound
+		return nil, "", 0, "", nil, fs.ErrNotExist
 	}
 	refs := append([]manifestChunk(nil), manifest.Chunks...)
 	sort.Slice(refs, func(i, j int) bool {

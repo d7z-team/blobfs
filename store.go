@@ -3,6 +3,7 @@ package blobfs
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -23,6 +24,8 @@ type Store struct {
 	lockFile    afero.File
 	cfg         Config
 
+	// Lock order: metaMu → leaseMu → pinMu. Lease and pin locks can also be
+	// acquired independently; never acquire metaMu while holding either.
 	metaMu                 sync.RWMutex
 	meta                   *metadata
 	metaLog                afero.File
@@ -30,6 +33,7 @@ type Store struct {
 	commitsSinceCheckpoint int
 	lastCheckpointTime     time.Time
 	lastCheckpointErr      error
+	metaWriteErr           error
 	recoveryWarnings       []metadataReplayWarning
 
 	pinMu sync.Mutex
@@ -42,15 +46,15 @@ type Store struct {
 	lastBackgroundGCAt  time.Time
 	lastBackgroundGC    *GCResult
 	lastBackgroundGCErr error
-	bgTicker            *time.Ticker
 
 	handleMu sync.Mutex
 	handles  map[storeHandle]struct{}
 
-	leaseMu sync.Mutex
-	leases  map[string]*segmentLease
+	leaseMu     sync.Mutex
+	leases      map[string]map[string]*segmentLease
+	leaseCount  int
+	nextLeaseID uint64
 
-	diagMu           sync.Mutex
 	refCountWarnings []string
 
 	lifeMu  sync.Mutex
@@ -75,7 +79,7 @@ func Open(baseDir string, cfg Config) (*Store, error) {
 }
 
 // OpenFS opens a store rooted at baseDir on the provided afero filesystem.
-func OpenFS(fs afero.Fs, baseDir string, cfg Config) (*Store, error) {
+func OpenFS(fs afero.Fs, baseDir string, cfg Config) (_ *Store, openErr error) {
 	if fs == nil {
 		return nil, ErrNilFilesystem
 	}
@@ -95,12 +99,25 @@ func OpenFS(fs afero.Fs, baseDir string, cfg Config) (*Store, error) {
 		cfg:         cfg,
 		pins:        map[string]int{},
 		handles:     map[storeHandle]struct{}{},
-		leases:      map[string]*segmentLease{},
+		leases:      map[string]map[string]*segmentLease{},
 		ctx:         storeCtx,
 		cancel:      cancel,
 		closed:      make(chan struct{}),
 	}
-	if err := fs.MkdirAll(store.metaDir, 0o755); err != nil {
+	defer func() {
+		if openErr == nil {
+			return
+		}
+		cancel()
+		if store.metaLog != nil {
+			_ = store.metaLog.Close()
+		}
+		if store.lockFile != nil {
+			_ = store.lockFile.Close()
+			_ = fs.Remove(store.lockPath)
+		}
+	}()
+	if err := mkdirAllSync(fs, store.metaDir, 0o755); err != nil {
 		return nil, err
 	}
 	lockFile, err := fs.OpenFile(store.lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -108,45 +125,60 @@ func OpenFS(fs afero.Fs, baseDir string, cfg Config) (*Store, error) {
 		return nil, err
 	}
 	store.lockFile = lockFile
-	if err := fs.MkdirAll(store.segmentsDir, 0o755); err != nil {
-		_ = store.Close()
+	if err := mkdirAllSync(fs, store.segmentsDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := fs.MkdirAll(store.stagingDir, 0o700); err != nil {
-		_ = store.Close()
+	if err := mkdirAllSync(fs, store.stagingDir, 0o700); err != nil {
 		return nil, err
 	}
 	var loadReport metadataLoadReport
 	store.meta, store.metaLogName, loadReport, err = loadMetadata(fs, store.metaDir)
 	if err != nil {
-		_ = store.Close()
 		return nil, err
 	}
 	store.recoveryWarnings = append([]metadataReplayWarning(nil), loadReport.ReplayWarnings...)
-	if _, err := fs.Stat(filepath.Join(store.metaDir, metaCleanShutdownFile)); err == nil {
-		// Clean shutdown — skip staging/orphan scan.
-		_ = fs.Remove(filepath.Join(store.metaDir, metaCleanShutdownFile))
-	} else {
-		if err := store.cleanupStagingAndOrphans(); err != nil {
-			_ = store.Close()
+	markerErr := fs.Remove(filepath.Join(store.metaDir, metaCleanShutdownFile))
+	cleanShutdown := markerErr == nil
+	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+		return nil, markerErr
+	}
+	if cleanShutdown {
+		if err := syncDir(fs, store.metaDir); err != nil {
 			return nil, err
 		}
 	}
 	txlogDir := metaTxLogDir(store.metaDir)
 	if err := fs.MkdirAll(txlogDir, 0o755); err != nil {
-		_ = store.Close()
 		return nil, err
 	}
 	logPath := filepath.Join(txlogDir, store.metaLogName)
 	metaLog, err := fs.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		_ = store.Close()
 		return nil, err
 	}
 	store.metaLog = metaLog
+	if len(loadReport.ReplayWarnings) > 0 {
+		if err := metaLog.Truncate(loadReport.ValidLogBytes); err != nil {
+			return nil, err
+		}
+		// afero append handles may retain the pre-truncation offset.
+		if _, err := metaLog.Seek(0, io.SeekEnd); err != nil {
+			return nil, err
+		}
+	}
+	if err := metaLog.Sync(); err != nil {
+		return nil, err
+	}
+	if err := syncDir(fs, txlogDir); err != nil {
+		return nil, err
+	}
+	if !cleanShutdown {
+		if err := store.cleanupStagingAndOrphans(); err != nil {
+			return nil, err
+		}
+	}
 	store.lastCheckpointTime = time.Now()
 	if err := saveSuperBlock(store.fs, store.metaDir, store.meta.TxID, store.metaLogName); err != nil {
-		_ = store.Close()
 		return nil, err
 	}
 	if store.cfg.GC.BackgroundGCInterval > 0 {
@@ -156,16 +188,15 @@ func OpenFS(fs afero.Fs, baseDir string, cfg Config) (*Store, error) {
 }
 
 func (s *Store) startBackgroundGC() {
-	s.bgTicker = time.NewTicker(s.cfg.GC.BackgroundGCInterval)
+	ticker := time.NewTicker(s.cfg.GC.BackgroundGCInterval)
 	s.bgWG.Add(1)
 	s.bgRuns = true
 
 	go func() {
 		defer func() {
-			s.bgTicker.Stop()
+			ticker.Stop()
 			s.lifeMu.Lock()
 			s.bgRuns = false
-			s.bgTicker = nil
 			s.lifeMu.Unlock()
 			s.bgWG.Done()
 		}()
@@ -173,9 +204,7 @@ func (s *Store) startBackgroundGC() {
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-s.closed:
-				return
-			case <-s.bgTicker.C:
+			case <-ticker.C:
 				result, err := s.RunGC(s.ctx, GCOptions{Compact: true})
 				s.backgroundMu.Lock()
 				s.lastBackgroundGCAt = time.Now()
@@ -282,7 +311,7 @@ func (s *Store) Close() error {
 			if cErr := s.cleanupStagingAndOrphans(); cErr != nil {
 				closeErr = errors.Join(closeErr, cErr)
 			} else {
-				if mErr := afero.WriteFile(s.fs, filepath.Join(s.metaDir, metaCleanShutdownFile), []byte("1"), 0o600); mErr != nil {
+				if mErr := writeFileAtomicSync(s.fs, filepath.Join(s.metaDir, metaCleanShutdownFile), []byte("1"), 0o600); mErr != nil {
 					closeErr = errors.Join(closeErr, mErr)
 				}
 			}
@@ -291,6 +320,8 @@ func (s *Store) Close() error {
 			closeErr = errors.Join(closeErr, s.lockFile.Close())
 			if err := s.fs.Remove(s.lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				closeErr = errors.Join(closeErr, err)
+			} else {
+				closeErr = errors.Join(closeErr, syncDir(s.fs, s.metaDir))
 			}
 			s.lockFile = nil
 		}

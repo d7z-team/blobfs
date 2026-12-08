@@ -2,297 +2,223 @@ package blobfs
 
 import (
 	"context"
+	"os"
 	"runtime"
 	"sort"
 	"sync"
 )
 
-// TenantCount holds per-tenant statistics used for progress estimation.
+// TenantCount reports namespace counts for one tenant.
 type TenantCount struct {
-	TenantID       string // tenant ID
-	TotalInodes    int64  // total inode count
-	TotalDirs      int64  // directory count
-	TotalFiles     int64  // file count
-	TotalBytes     int64  // logical file size
-	EstimatedTotal int64  // global estimate for progress percentage
+	TenantID       string
+	TotalInodes    int64
+	TotalDirs      int64
+	TotalFiles     int64
+	TotalBytes     int64
+	EstimatedTotal int64
 }
 
-// walkResult represents a single item in walk traversal.
-type walkResult struct {
+// WalkResult is one inode snapshot with its tenant-relative path.
+// A tenant root has Path "" and Depth 0. Options are copied into the snapshot.
+type WalkResult struct {
 	TenantID string
+	Path     string
 	Inode    inodeRecord
 	Depth    int
 }
 
-// WalkFunc is the callback for each walked inode.
-// Returns false to abort traversal as soon as possible.
-type WalkFunc func(result walkResult) bool
+// WalkFunc handles a snapshot entry. Callbacks may run concurrently; false
+// cancels the entire traversal and causes context.Canceled to be returned.
+type WalkFunc func(result WalkResult) bool
 
-// WalkOptions controls walk behavior.
+// WalkOptions controls callback concurrency, queue capacity, and visibility.
 type WalkOptions struct {
-	Workers        int  // parallel worker count (default runtime.NumCPU)
-	BatchSize      int  // channel buffer size (default 10000)
-	IncludeDeleted bool // include DELETED state inodes
+	Workers        int
+	BatchSize      int
+	IncludeDeleted bool
 }
 
 type walkSnapshot struct {
-	tenants    map[string]uint64
-	inodes     map[uint64]inodeRecord
-	dirEntries map[uint64][]uint64
+	entries []WalkResult
+	counts  map[string]*TenantCount
 }
 
-type walkRoot struct {
-	tenantID string
-	inodeID  uint64
-}
-
-func (s *Store) takeWalkSnapshot() *walkSnapshot {
+func (s *Store) takeWalkSnapshot(ctx context.Context, tenantID string, includeDeleted bool) (*walkSnapshot, error) {
 	s.metaMu.RLock()
 	defer s.metaMu.RUnlock()
-
-	snapshot := &walkSnapshot{
-		tenants:    make(map[string]uint64, len(s.meta.Tenants)),
-		inodes:     make(map[uint64]inodeRecord, len(s.meta.Inodes)),
-		dirEntries: make(map[uint64][]uint64, len(s.meta.DirEntries)),
+	snapshot := &walkSnapshot{counts: map[string]*TenantCount{}}
+	tenants := []string{tenantID}
+	if tenantID == "" {
+		tenants = make([]string, 0, len(s.meta.Tenants))
+		for tenant := range s.meta.Tenants {
+			tenants = append(tenants, tenant)
+		}
+		sort.Strings(tenants)
 	}
-	for tenantID, rootID := range s.meta.Tenants {
-		snapshot.tenants[tenantID] = rootID
-	}
-	for inodeID, inode := range s.meta.Inodes {
-		if inode == nil {
+	for _, tenant := range tenants {
+		rootID := s.meta.Tenants[tenant]
+		if rootID == 0 {
 			continue
 		}
-		next := *inode
-		next.Options = copyOptions(inode.Options)
-		snapshot.inodes[inodeID] = next
-	}
-	for parentID, entries := range s.meta.DirEntries {
-		if len(entries) == 0 {
-			continue
+		count := &TenantCount{TenantID: tenant}
+		snapshot.counts[tenant] = count
+		type entry struct {
+			id    uint64
+			path  string
+			depth int
 		}
-		children := make([]uint64, 0, len(entries))
-		for _, name := range sortedNames(entries) {
-			children = append(children, entries[name])
+		queue := []entry{{id: rootID}}
+		visited := map[uint64]bool{}
+		for head := 0; head < len(queue); head++ {
+			if err := contextError(ctx); err != nil {
+				return nil, err
+			}
+			item := queue[head]
+			if visited[item.id] {
+				continue
+			}
+			visited[item.id] = true
+			inode := s.meta.Inodes[item.id]
+			if inode == nil || (!includeDeleted && !inodeVisibleState(inode.State)) {
+				continue
+			}
+			inodeCopy := *inode
+			inodeCopy.Options = copyOptions(inode.Options)
+			snapshot.entries = append(snapshot.entries, WalkResult{TenantID: tenant, Path: item.path, Inode: inodeCopy, Depth: item.depth})
+			count.TotalInodes++
+			if inode.Kind == fileKindDir {
+				count.TotalDirs++
+				for _, name := range sortedNames(s.meta.DirEntries[item.id]) {
+					path := name
+					if item.path != "" {
+						path = item.path + "/" + name
+					}
+					queue = append(queue, entry{id: s.meta.DirEntries[item.id][name], path: path, depth: item.depth + 1})
+				}
+			} else {
+				count.TotalFiles++
+				count.TotalBytes += inode.Size
+			}
 		}
-		snapshot.dirEntries[parentID] = children
 	}
-	return snapshot
+	total := int64(len(snapshot.entries))
+	for _, count := range snapshot.counts {
+		count.EstimatedTotal = total
+	}
+	return snapshot, nil
 }
 
 func normalizeWalkOptions(opts *WalkOptions) WalkOptions {
-	if opts == nil {
-		return WalkOptions{Workers: runtime.NumCPU(), BatchSize: 10000}
+	var result WalkOptions
+	if opts != nil {
+		result = *opts
 	}
-	next := *opts
-	if next.Workers <= 0 {
-		next.Workers = runtime.NumCPU()
+	if result.Workers <= 0 {
+		result.Workers = runtime.NumCPU()
 	}
-	if next.BatchSize <= 0 {
-		next.BatchSize = 10000
+	if result.BatchSize <= 0 {
+		result.BatchSize = 10000
 	}
-	return next
+	return result
 }
 
-func (snap *walkSnapshot) countTenant(tenantID string) *TenantCount {
-	count := &TenantCount{TenantID: tenantID}
-	rootID := snap.tenants[tenantID]
-	if rootID == 0 {
-		return count
-	}
-
-	type queueItem struct {
-		inodeID uint64
-	}
-	queue := []queueItem{{inodeID: rootID}}
-	visited := map[uint64]struct{}{}
-	for len(queue) > 0 {
-		item := queue[0]
-		queue = queue[1:]
-		if _, ok := visited[item.inodeID]; ok {
-			continue
-		}
-		visited[item.inodeID] = struct{}{}
-
-		inode, ok := snap.inodes[item.inodeID]
-		if !ok || !inodeVisibleState(inode.State) {
-			continue
-		}
-		count.TotalInodes++
-		if inode.Kind == fileKindDir {
-			count.TotalDirs++
-			for _, childID := range snap.dirEntries[item.inodeID] {
-				queue = append(queue, queueItem{inodeID: childID})
-			}
-			continue
-		}
-		count.TotalFiles++
-		count.TotalBytes += inode.Size
-	}
-	return count
-}
-
-// CountAll counts inodes across all tenants (for progress estimation).
+// CountAll counts visible, reachable entries across all tenants.
 func (s *Store) CountAll(ctx context.Context) (map[string]*TenantCount, error) {
 	if err := s.beginOp(ctx); err != nil {
 		return nil, err
 	}
 	defer s.endOp()
-
-	snapshot := s.takeWalkSnapshot()
-	tenantIDs := make([]string, 0, len(snapshot.tenants))
-	for tenantID := range snapshot.tenants {
-		tenantIDs = append(tenantIDs, tenantID)
+	snapshot, err := s.takeWalkSnapshot(ctx, "", false)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(tenantIDs)
-
-	counts := make(map[string]*TenantCount, len(tenantIDs))
-	var total int64
-	for _, tenantID := range tenantIDs {
-		if err := contextError(ctx); err != nil {
-			return nil, err
-		}
-		count := snapshot.countTenant(tenantID)
-		total += count.TotalInodes
-		counts[tenantID] = count
-	}
-	for _, count := range counts {
-		count.EstimatedTotal = total
-	}
-	return counts, nil
+	return snapshot.counts, nil
 }
 
-// WalkAll walks all inodes across all tenants.
-// Walk operates on a read-only snapshot; order is not guaranteed.
-// Results represent a point-in-time consistent view.
+// WalkAll visits a consistent namespace snapshot across all tenants.
 func (s *Store) WalkAll(ctx context.Context, fn WalkFunc, opts *WalkOptions) error {
 	if err := s.beginOp(ctx); err != nil {
 		return err
 	}
 	defer s.endOp()
-
-	snapshot := s.takeWalkSnapshot()
-	tenantIDs := make([]string, 0, len(snapshot.tenants))
-	for tenantID := range snapshot.tenants {
-		tenantIDs = append(tenantIDs, tenantID)
+	if fn == nil {
+		return os.ErrInvalid
 	}
-	sort.Strings(tenantIDs)
-
-	roots := make([]walkRoot, 0, len(tenantIDs))
-	for _, tenantID := range tenantIDs {
-		roots = append(roots, walkRoot{tenantID: tenantID, inodeID: snapshot.tenants[tenantID]})
+	options := normalizeWalkOptions(opts)
+	snapshot, err := s.takeWalkSnapshot(ctx, "", options.IncludeDeleted)
+	if err != nil {
+		return err
 	}
-	return walkSnapshotRoots(ctx, snapshot, roots, fn, normalizeWalkOptions(opts))
+	return dispatchWalk(ctx, snapshot, fn, options)
 }
 
-// WalkTenant walks all inodes under a single tenant.
+// WalkTenant snapshots and visits only one tenant's reachable subtree.
 func (s *Store) WalkTenant(ctx context.Context, tenantID string, fn WalkFunc, opts *WalkOptions) error {
 	if err := s.beginOp(ctx); err != nil {
 		return err
 	}
 	defer s.endOp()
-
-	snapshot := s.takeWalkSnapshot()
-	rootID := snapshot.tenants[tenantID]
-	if rootID == 0 {
-		return nil
+	if fn == nil {
+		return os.ErrInvalid
 	}
-	return walkSnapshotRoots(ctx, snapshot, []walkRoot{{tenantID: tenantID, inodeID: rootID}}, fn, normalizeWalkOptions(opts))
+	if err := validateTenantID(tenantID, s.cfg); err != nil {
+		return err
+	}
+	options := normalizeWalkOptions(opts)
+	snapshot, err := s.takeWalkSnapshot(ctx, tenantID, options.IncludeDeleted)
+	if err != nil {
+		return err
+	}
+	return dispatchWalk(ctx, snapshot, fn, options)
 }
 
-func walkSnapshotRoots(ctx context.Context, snap *walkSnapshot, roots []walkRoot, fn WalkFunc, opts WalkOptions) error {
+func dispatchWalk(ctx context.Context, snapshot *walkSnapshot, fn WalkFunc, opts WalkOptions) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	work := make(chan walkResult, opts.BatchSize)
+	if len(snapshot.entries) == 0 {
+		return ctx.Err()
+	}
+	work := make(chan WalkResult, min(opts.BatchSize, len(snapshot.entries)))
 	var wg sync.WaitGroup
-
-	for range opts.Workers {
+	for range min(opts.Workers, len(snapshot.entries)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for item := range work {
-				if !fn(item) {
-					cancel()
+			for {
+				select {
+				case <-ctx.Done():
 					return
-				}
-				if ctx.Err() != nil {
-					return
+				case item, ok := <-work:
+					if !ok || ctx.Err() != nil {
+						return
+					}
+					if !fn(item) {
+						cancel()
+						return
+					}
 				}
 			}
 		}()
 	}
-
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer close(work)
-
-		var producers sync.WaitGroup
-		for _, root := range roots {
-			producers.Add(1)
-			go func(root walkRoot) {
-				defer producers.Done()
-				walkDirBFS(ctx, snap, root, opts.IncludeDeleted, work)
-			}(root)
+		for _, item := range snapshot.entries {
+			select {
+			case <-ctx.Done():
+				return
+			case work <- item:
+			}
 		}
-		producers.Wait()
 	}()
-
 	wg.Wait()
 	return ctx.Err()
 }
 
-// walkDirBFS performs non-recursive BFS traversal.
-func walkDirBFS(ctx context.Context, snap *walkSnapshot, root walkRoot, includeDeleted bool, work chan<- walkResult) {
-	if root.inodeID == 0 {
-		return
-	}
-
-	type queueItem struct {
-		inodeID uint64
-		depth   int
-	}
-	queue := []queueItem{{inodeID: root.inodeID}}
-	visited := map[uint64]struct{}{}
-
-	for len(queue) > 0 {
-		if ctx.Err() != nil {
-			return
-		}
-
-		item := queue[0]
-		queue = queue[1:]
-		if _, ok := visited[item.inodeID]; ok {
-			continue
-		}
-		visited[item.inodeID] = struct{}{}
-
-		inode, ok := snap.inodes[item.inodeID]
-		if !ok {
-			continue
-		}
-		if !includeDeleted && !inodeVisibleState(inode.State) {
-			continue
-		}
-
-		select {
-		case <-ctx.Done():
-			return
-		case work <- walkResult{TenantID: root.tenantID, Inode: inode, Depth: item.depth}:
-		}
-
-		if inode.Kind != fileKindDir {
-			continue
-		}
-		for _, childID := range snap.dirEntries[item.inodeID] {
-			queue = append(queue, queueItem{inodeID: childID, depth: item.depth + 1})
-		}
-	}
-}
-
-// walkDirBFSCollectLocked performs non-recursive BFS traversal and collects reachable inodes.
-// Caller must hold metaMu.
-func walkDirBFSCollectLocked(meta *metadata, inodeID uint64, reachable map[uint64]bool) {
+// collectReachableInodesLocked marks the namespace without copying records.
+// Caller holds metaMu.
+func collectReachableInodesLocked(meta *metadata, inodeID uint64, reachable map[uint64]bool) {
 	if inodeID == 0 || reachable[inodeID] {
 		return
 	}

@@ -1,0 +1,187 @@
+package blobfs
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/afero"
+)
+
+func BenchmarkSmallObjectPut(b *testing.B) {
+	for _, disk := range []bool{false, true} {
+		b.Run(map[bool]string{false: "memory", true: "disk"}[disk], func(b *testing.B) {
+			var fsys afero.Fs = afero.NewMemMapFs()
+			base := "/blobfs"
+			if disk {
+				fsys = afero.NewOsFs()
+				base = b.TempDir()
+			}
+			cfg := DefaultConfig()
+			cfg.Chunking = ChunkingConfig{Algorithm: "FastCDC", MinSize: 512, AvgSize: 1024, MaxSize: 4096}
+			store, err := OpenFS(fsys, base, cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = store.Close() })
+			data := make([]byte, 4096)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				data[0], data[1] = byte(i), byte(i>>8)
+				if _, err := store.Put(context.Background(), "tenant", strconv.Itoa(i), bytes.NewReader(data), nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCheckpoint(b *testing.B) {
+	for _, size := range []int{1000, 10000} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			fsys := afero.NewMemMapFs()
+			meta := checkpointBenchmarkMetadata(size)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := saveCheckpoint(fsys, "/meta", meta); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkVFSPartialUpdate(b *testing.B) {
+	cfg := DefaultConfig()
+	cfg.Chunking = ChunkingConfig{Algorithm: "FastCDC", MinSize: 64 << 10, AvgSize: 256 << 10, MaxSize: 1 << 20}
+	store, err := OpenFS(afero.NewMemMapFs(), "/blobfs", cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = store.Close() })
+	if _, err := store.Put(context.Background(), "tenant", "file", bytes.NewReader(bytes.Repeat([]byte("content"), 1<<20)), nil); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		file, err := store.OpenFile("tenant/file", os.O_RDWR, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := file.WriteAt([]byte(fmt.Sprintf("%08d", i)), 0); err != nil {
+			b.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWalkTenantSnapshot(b *testing.B) {
+	store, err := OpenFS(afero.NewMemMapFs(), "/blobfs", DefaultConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = store.Close() })
+	for _, tenant := range []string{"small", "large"} {
+		if err := store.MkdirAll(tenant, 0o755); err != nil {
+			b.Fatal(err)
+		}
+	}
+	store.metaMu.Lock()
+	parent := store.meta.Tenants["large"]
+	store.meta.DirEntries[parent] = map[string]uint64{}
+	for i := 0; i < 10000; i++ {
+		id := store.nextInodeIDLocked()
+		name := strconv.Itoa(i)
+		store.meta.Inodes[id] = &inodeRecord{InodeID: id, TenantID: "large", ParentInode: parent, Name: name, Kind: fileKindFile, State: fileStateActive}
+		store.meta.DirEntries[parent][name] = id
+	}
+	store.metaMu.Unlock()
+	for _, tenant := range []string{"small", "large", ""} {
+		b.Run(map[string]string{"small": "small", "large": "large", "": "all"}[tenant], func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := store.takeWalkSnapshot(context.Background(), tenant, false); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func checkpointBenchmarkMetadata(size int) *metadata {
+	meta := newMetadata()
+	meta.Tenants["tenant"] = 1
+	meta.Inodes[1] = &inodeRecord{InodeID: 1, TenantID: "tenant", Kind: fileKindDir, State: fileStateActive}
+	meta.DirEntries[1] = map[string]uint64{}
+	for i := 0; i < size; i++ {
+		id := uint64(i + 2)
+		name := strconv.Itoa(i)
+		meta.Inodes[id] = &inodeRecord{InodeID: id, TenantID: "tenant", ParentInode: 1, Name: name, Kind: fileKindFile, State: fileStateActive, FileHash: strings.Repeat("a", 64), ManifestID: strings.Repeat("b", 64), Size: 4096, Options: map[string]string{"kind": "benchmark"}}
+		meta.DirEntries[1][name] = id
+	}
+	return meta
+}
+
+func BenchmarkCheckpointLoad(b *testing.B) {
+	for _, size := range []int{1000, 10000} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			fsys := afero.NewMemMapFs()
+			if err := saveCheckpoint(fsys, "/meta", checkpointBenchmarkMetadata(size)); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := readCheckpointDir(fsys, "/meta/checkpoint"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkLeasedObjectOpen(b *testing.B) {
+	for _, segments := range []int{1, 64} {
+		b.Run(strconv.Itoa(segments), func(b *testing.B) {
+			cfg := DefaultConfig()
+			cfg.SegmentSize = 128
+			cfg.Chunking = ChunkingConfig{Algorithm: "FastCDC", MinSize: 64, AvgSize: 64, MaxSize: 64}
+			store, err := OpenFS(afero.NewMemMapFs(), "/blobfs", cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = store.Close() })
+			data := make([]byte, segments*64)
+			if _, err := rand.New(rand.NewSource(11)).Read(data); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := store.Put(context.Background(), "tenant", "file", bytes.NewReader(data), nil); err != nil {
+				b.Fatal(err)
+			}
+			opts := &LeaseOptions{TTL: time.Hour, AutoRenew: false}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				reader, _, err := store.OpenObjectWithLease(context.Background(), "tenant", "file", opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := reader.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

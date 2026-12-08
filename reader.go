@@ -3,6 +3,7 @@ package blobfs
 import (
 	"context"
 	"io"
+	"io/fs"
 	"sort"
 	"sync"
 	"time"
@@ -25,6 +26,10 @@ type ObjectReader struct {
 	info           ObjectInfo
 	pinnedSegments []string
 	leaseHandles   []*LeaseHandle
+	leaseTTL       time.Duration
+	leaseAutoRenew bool
+	renewInterval  time.Duration
+	nextRenew      time.Time
 }
 
 type chunkSnapshot struct {
@@ -55,7 +60,7 @@ func (s *Store) openReader(tenantID, path string, rangeOffset, rangeLength int64
 	}
 	manifest := s.meta.Manifests[inode.ManifestID]
 	if manifest == nil || manifest.State == manifestStateDeleted {
-		return nil, errManifestNotFound
+		return nil, fs.ErrNotExist
 	}
 	if manifest.State == manifestStateDegraded {
 		return nil, ErrObjectDegraded
@@ -132,16 +137,11 @@ func (r *ObjectReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 
-	if len(r.leaseHandles) > 0 && r.leaseHandles[0] != nil {
-		if time.Until(r.leaseHandles[0].expires) < 30*time.Minute {
-			go func() {
-				for _, h := range r.leaseHandles {
-					if h.autoRenew {
-						_ = h.Renew(context.Background(), time.Hour)
-					}
-				}
-			}()
+	if r.leaseAutoRenew && !time.Now().Before(r.nextRenew) {
+		for _, h := range r.leaseHandles {
+			_ = h.Renew(context.Background(), r.leaseTTL)
 		}
+		r.nextRenew = time.Now().Add(r.renewInterval)
 	}
 
 	total := 0
@@ -231,9 +231,12 @@ func (r *ObjectReader) forceCloseFromStore() error {
 	return r.Close()
 }
 
-// Info returns metadata captured when the reader was opened.
+// Info returns metadata captured when the reader was opened, with an independent
+// copy of its user options.
 func (r *ObjectReader) Info() ObjectInfo {
-	return r.info
+	info := r.info
+	info.Options = copyOptions(info.Options)
+	return info
 }
 
 // ETag returns the file content hash for the opened object.

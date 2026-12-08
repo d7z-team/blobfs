@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1215,7 +1216,14 @@ func TestRefCountWarningReportedByHealth(t *testing.T) {
 		t.Fatal("refcount_integrity should be OK initially")
 	}
 
-	store.recordRefCountWarning("test warning: chunk abc refcount went negative (delta=-1, was=0)")
+	putTestBytes(t, store, "tenant-a", "warning", []byte("content"))
+	chunk, _ := firstChunkSnapshot(t, store, "tenant-a", "warning")
+	store.metaMu.Lock()
+	store.meta.Chunks[chunk.ChunkID].RefCount = 0
+	store.metaMu.Unlock()
+	if err := store.DeleteObject(testContext(t), "tenant-a", "warning"); err != nil {
+		t.Fatal(err)
+	}
 
 	report, err = store.Health(testContext(t))
 	if err != nil {
@@ -1227,15 +1235,12 @@ func TestRefCountWarningReportedByHealth(t *testing.T) {
 	if report.State != HealthDegraded {
 		t.Fatalf("health state = %s, want DEGRADED", report.State)
 	}
-	if store.refCountWarningCount() != 1 {
-		t.Fatalf("refCountWarningCount = %d, want 1", store.refCountWarningCount())
-	}
 
 	warnings, err := store.GetRefCountWarnings(testContext(t))
 	if err != nil {
 		t.Fatalf("get warnings: %v", err)
 	}
-	if len(warnings) != 1 || warnings[0] != "test warning: chunk abc refcount went negative (delta=-1, was=0)" {
+	if len(warnings) != 1 || !strings.Contains(warnings[0], chunk.ChunkID) {
 		t.Fatalf("got warnings %v, want 1 specific warning", warnings)
 	}
 
@@ -1260,9 +1265,6 @@ func TestRefCountWarningReportedByHealth(t *testing.T) {
 	if err := store.ClearRefCountWarnings(testContext(t)); err != nil {
 		t.Fatalf("clear warnings: %v", err)
 	}
-	if store.refCountWarningCount() != 0 {
-		t.Fatalf("refCountWarningCount = %d after clear, want 0", store.refCountWarningCount())
-	}
 
 	report, err = store.Health(testContext(t))
 	if err != nil {
@@ -1272,10 +1274,14 @@ func TestRefCountWarningReportedByHealth(t *testing.T) {
 		t.Fatal("refcount_integrity should be OK after clear")
 	}
 
+	store.metaMu.Lock()
 	for i := 0; i < maxRefCountWarnings+10; i++ {
-		store.recordRefCountWarning("warning " + strconv.Itoa(i))
+		var ops []metaOp
+		appendRefDeltaOpsLocked(store.meta, &ops, nil, nil, map[string]int{chunk.ChunkID: -1}, 0, &store.refCountWarnings)
 	}
-	if store.refCountWarningCount() != maxRefCountWarnings {
-		t.Fatalf("refCountWarningCount = %d after overflow, want %d", store.refCountWarningCount(), maxRefCountWarnings)
+	store.metaMu.Unlock()
+	warnings, err = store.GetRefCountWarnings(testContext(t))
+	if err != nil || len(warnings) != maxRefCountWarnings {
+		t.Fatalf("warning limit: %d %v", len(warnings), err)
 	}
 }

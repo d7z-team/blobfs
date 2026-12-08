@@ -2,326 +2,165 @@ package blobfs
 
 import (
 	"context"
-	"sync"
+	"errors"
+	"io/fs"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestCleanupStoreBasic(t *testing.T) {
-	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a/d1", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	putTestBytes(t, store, "tenant-a", "d1/file1", []byte("content1"))
-	putTestBytes(t, store, "tenant-a", "d1/file2", []byte("content2"))
-
-	ctx, cancel := context.WithTimeout(testContext(t), 30*time.Second)
-	defer cancel()
-
-	var mu sync.Mutex
-	deletedCount := 0
-	err := store.CleanupStore(ctx, &CleanupOptions{
-		Workers: 2,
-		Filter: func(info *CleanupInfo) bool {
-			return info.Inode.Kind == fileKindFile
-		},
-		ErrorHandler: func(err error, info *CleanupInfo) {
-			mu.Lock()
-			deletedCount++
-			mu.Unlock()
-		},
-	})
-	if err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
-	mu.Lock()
-	if deletedCount != 2 {
-		t.Fatalf("expected 2 deletions, got %d", deletedCount)
-	}
-	mu.Unlock()
-}
-
-func TestCleanupStoreDryRun(t *testing.T) {
-	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a/d1", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	putTestBytes(t, store, "tenant-a", "d1/file1", []byte("content1"))
-	putTestBytes(t, store, "tenant-a", "d1/file2", []byte("content2"))
-
-	ctx, cancel := context.WithTimeout(testContext(t), 30*time.Second)
-	defer cancel()
-
-	err := store.CleanupStore(ctx, &CleanupOptions{
-		Workers: 2,
-		DryRun:  true,
-		Filter: func(info *CleanupInfo) bool {
-			return info.Inode.Kind == fileKindFile
-		},
-	})
-	if err != nil {
-		t.Fatalf("cleanup dry run: %v", err)
-	}
-
-	counts, err := store.CountAll(ctx)
-	if err != nil {
-		t.Fatalf("countall: %v", err)
-	}
-	if counts["tenant-a"].TotalFiles != 2 {
-		t.Fatalf("expected 2 files still exist after dry run, got %d", counts["tenant-a"].TotalFiles)
+func TestCleanupSelectionMatchesCountAndDryRun(t *testing.T) {
+	for _, workers := range []int{1, 4} {
+		t.Run(string(rune('0'+workers)), func(t *testing.T) {
+			store := openTestStore(t)
+			for _, tenant := range []string{"tenant-a", "tenant-b"} {
+				if err := store.MkdirAll(tenant+"/docs/deep", 0o755); err != nil {
+					t.Fatal(err)
+				}
+				putTestBytes(t, store, tenant, "docs/deep/old", []byte("old"))
+				putTestBytes(t, store, tenant, "docs/deep/keep", []byte("keep"))
+			}
+			store.metaMu.Lock()
+			inode, err := store.resolvePathLocked("tenant-a", "docs/deep/old")
+			if err != nil {
+				store.metaMu.Unlock()
+				t.Fatal(err)
+			}
+			inode.UpdatedAt = 1
+			store.metaMu.Unlock()
+			filter := func(info *CleanupInfo) bool {
+				if info.Path == "" || info.TenantID == "" || info.Depth != 3 || info.Size == 0 || info.CreatedAt.IsZero() || info.State != fileStateActive {
+					t.Errorf("incomplete cleanup info: %+v", info)
+				}
+				return info.TenantID == "tenant-a" && info.Path == "docs/deep/old" && info.UpdatedAt.Before(time.Unix(1, 0))
+			}
+			counts, err := store.CountStoreBeforeCleanup(testContext(t), filter)
+			if err != nil || counts["files"] != 1 {
+				t.Fatalf("count: %v %v", counts, err)
+			}
+			opts := &CleanupOptions{Workers: workers, Filter: filter, DryRun: true, ErrorHandler: func(err error, info *CleanupInfo) { t.Errorf("unexpected error for %s: %v", info.Path, err) }}
+			if err := store.CleanupStore(testContext(t), opts); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.StatObject(testContext(t), "tenant-a", "docs/deep/old"); err != nil {
+				t.Fatal(err)
+			}
+			opts.DryRun = false
+			if err := store.CleanupStore(testContext(t), opts); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.StatObject(testContext(t), "tenant-a", "docs/deep/old"); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("selected file still exists: %v", err)
+			}
+			for _, target := range []struct{ tenant, path string }{{"tenant-a", "docs/deep/keep"}, {"tenant-b", "docs/deep/old"}} {
+				if _, err := store.StatObject(testContext(t), target.tenant, target.path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.Stat("tenant-a/docs/deep"); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
-func TestCleanupStoreProgressCallback(t *testing.T) {
+func TestCleanupReturnsConflictAndContinues(t *testing.T) {
 	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
+	putTestBytes(t, store, "tenant-a", "a", []byte("old"))
+	putTestBytes(t, store, "tenant-a", "b", []byte("delete"))
+	failures := 0
+	err := store.CleanupStore(testContext(t), &CleanupOptions{Workers: 1, Filter: func(info *CleanupInfo) bool {
+		if info.Path == "a" {
+			_, err := store.Put(context.Background(), info.TenantID, info.Path, strings.NewReader("new"), nil)
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		return true
+	}, ErrorHandler: func(err error, info *CleanupInfo) {
+		if !errors.Is(err, ErrConflict) || info.Path != "a" {
+			t.Errorf("unexpected cleanup error: %v %+v", err, info)
+		}
+		failures++
+	}})
+	if !errors.Is(err, ErrConflict) || failures != 1 {
+		t.Fatalf("result: %v, failures=%d", err, failures)
 	}
-	for i := 0; i < 10; i++ {
-		putTestBytes(t, store, "tenant-a", "file"+string(rune('0'+i)), []byte("content"))
+	if got := readTestBytes(t, store, "tenant-a", "a"); string(got) != "new" {
+		t.Fatalf("replacement deleted: %q", got)
 	}
-
-	ctx, cancel := context.WithTimeout(testContext(t), 30*time.Second)
-	defer cancel()
-
-	var mu sync.Mutex
-	var lastProgress int64
-	err := store.CleanupStore(ctx, &CleanupOptions{
-		Workers: 2,
-		Filter: func(info *CleanupInfo) bool {
-			return false
-		},
-		ProgressCallback: func(processed, total int64, current *TenantCount) bool {
-			mu.Lock()
-			lastProgress = processed
-			mu.Unlock()
-			return true
-		},
-	})
-	if err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
-	if lastProgress == 0 {
-		t.Fatal("expected progress callback to be called")
+	if _, err := store.StatObject(testContext(t), "tenant-a", "b"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("other item not processed: %v", err)
 	}
 }
 
-func TestCleanupStoreCancellation(t *testing.T) {
+func TestCleanupDetectsRecreatedInodeAndSkipsMissing(t *testing.T) {
+	for _, recreate := range []bool{false, true} {
+		t.Run(strconv.FormatBool(recreate), func(t *testing.T) {
+			store := openTestStore(t)
+			putTestBytes(t, store, "tenant-a", "file", []byte("old"))
+			err := store.CleanupStore(testContext(t), &CleanupOptions{Workers: 1, Filter: func(info *CleanupInfo) bool {
+				if err := store.DeleteObject(context.Background(), info.TenantID, info.Path); err != nil {
+					t.Error(err)
+				}
+				if recreate {
+					if _, err := store.Put(context.Background(), info.TenantID, info.Path, strings.NewReader("new"), nil); err != nil {
+						t.Error(err)
+					}
+				}
+				return true
+			}})
+			if recreate {
+				if !errors.Is(err, ErrConflict) {
+					t.Fatalf("recreated inode: %v", err)
+				}
+				if got := readTestBytes(t, store, "tenant-a", "file"); string(got) != "new" {
+					t.Fatal("new inode removed")
+				}
+			} else if err != nil {
+				t.Fatalf("already absent should be skipped: %v", err)
+			}
+		})
+	}
+}
+
+func TestCleanupStopsGloballyAndSerializesProgress(t *testing.T) {
 	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		for _, name := range []string{"a", "b", "c"} {
+			putTestBytes(t, store, tenant, name, []byte(name))
+		}
 	}
-	for i := 0; i < 100; i++ {
-		putTestBytes(t, store, "tenant-a", "file-"+string(rune('a'+i%26)), []byte("content"))
+	calls := 0
+	err := store.CleanupStore(testContext(t), &CleanupOptions{Workers: 4, Filter: func(*CleanupInfo) bool { return false }, ProgressCallback: func(processed, total int64, current *TenantCount) bool {
+		calls++
+		if processed != int64(calls) || total != 8 || current.TotalFiles != 3 {
+			t.Errorf("progress: %d/%d %+v", processed, total, current)
+		}
+		return calls < 2
+	}})
+	if !errors.Is(err, context.Canceled) || calls != 2 {
+		t.Fatalf("stop result: %v, calls=%d", err, calls)
 	}
+}
 
+func TestCleanupNilFilterAndCancellation(t *testing.T) {
+	store := openTestStore(t)
+	putTestBytes(t, store, "tenant-a", "file", []byte("keep"))
+	if err := store.CleanupStore(testContext(t), nil); err != nil {
+		t.Fatal(err)
+	}
+	counts, err := store.CountStoreBeforeCleanup(testContext(t), nil)
+	if err != nil || counts["files"] != 0 {
+		t.Fatalf("nil filter: %v %v", counts, err)
+	}
+	if got := readTestBytes(t, store, "tenant-a", "file"); string(got) != "keep" {
+		t.Fatal("nil filter deleted file")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-
-	err := store.CleanupStore(ctx, &CleanupOptions{
-		Workers: 2,
-		Filter: func(info *CleanupInfo) bool {
-			return true
-		},
-	})
-	if err == nil {
-		t.Fatal("expected error for cancelled context")
-	}
-}
-
-func TestCleanupStoreMultipleTenants(t *testing.T) {
-	store := openTestStore(t)
-	defer store.Close()
-
-	for i := 0; i < 5; i++ {
-		if err := store.MkdirAll("tenant-"+string(rune('a'+i))+"/d1", 0o755); err != nil {
-			t.Fatalf("mkdir: %v", err)
-		}
-		putTestBytes(t, store, "tenant-"+string(rune('a'+i)), "d1/file", []byte("content"))
-	}
-
-	ctx, cancel := context.WithTimeout(testContext(t), 30*time.Second)
-	defer cancel()
-
-	var mu sync.Mutex
-	tenantsSeen := make(map[string]bool)
-	err := store.CleanupStore(ctx, &CleanupOptions{
-		Workers: 2,
-		Filter: func(info *CleanupInfo) bool {
-			return false
-		},
-		ProgressCallback: func(processed, total int64, current *TenantCount) bool {
-			mu.Lock()
-			tenantsSeen[current.TenantID] = true
-			mu.Unlock()
-			return true
-		},
-	})
-	if err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
-	if len(tenantsSeen) != 5 {
-		t.Fatalf("expected 5 tenants, got %d", len(tenantsSeen))
-	}
-}
-
-func TestCleanupStoreAgeFilter(t *testing.T) {
-	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a/d1", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	putTestBytes(t, store, "tenant-a", "d1/oldfile", []byte("old content"))
-
-	time.Sleep(10 * time.Millisecond)
-	cutoff := time.Now()
-
-	putTestBytes(t, store, "tenant-a", "d1/newfile", []byte("new content"))
-
-	ctx, cancel := context.WithTimeout(testContext(t), 30*time.Second)
-	defer cancel()
-
-	var mu sync.Mutex
-	var deletedPaths []string
-	err := store.CleanupStore(ctx, &CleanupOptions{
-		Workers: 2,
-		Filter: func(info *CleanupInfo) bool {
-			return info.Inode.Kind == fileKindFile && info.UpdatedAt.Before(cutoff)
-		},
-		ErrorHandler: func(err error, info *CleanupInfo) {
-			mu.Lock()
-			deletedPaths = append(deletedPaths, info.Path)
-			mu.Unlock()
-		},
-	})
-	if err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
-	if len(deletedPaths) != 1 {
-		t.Fatalf("expected 1 deletion, got %d", len(deletedPaths))
-	}
-}
-
-func TestCleanupStoreErrorHandler(t *testing.T) {
-	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a/d1", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	putTestBytes(t, store, "tenant-a", "d1/file1", []byte("content1"))
-
-	ctx, cancel := context.WithTimeout(testContext(t), 30*time.Second)
-	defer cancel()
-
-	var mu sync.Mutex
-	errors := 0
-	err := store.CleanupStore(ctx, &CleanupOptions{
-		Workers: 2,
-		Filter: func(info *CleanupInfo) bool {
-			return info.Inode.Kind == fileKindFile
-		},
-		ErrorHandler: func(err error, info *CleanupInfo) {
-			mu.Lock()
-			errors++
-			mu.Unlock()
-		},
-	})
-	if err != nil {
-		t.Fatalf("cleanup: %v", err)
-	}
-	mu.Lock()
-	if errors != 1 {
-		t.Fatalf("expected 1 error, got %d", errors)
-	}
-	mu.Unlock()
-}
-
-func TestCleanupStoreWorkerScaling(t *testing.T) {
-	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	for i := 0; i < 50; i++ {
-		putTestBytes(t, store, "tenant-a", "file"+string(rune('0'+i%10)), []byte("content"))
-	}
-
-	ctx, cancel := context.WithTimeout(testContext(t), 30*time.Second)
-	defer cancel()
-
-	for _, workers := range []int{1, 2, 4, 8} {
-		count := 0
-		err := store.CleanupStore(ctx, &CleanupOptions{
-			Workers: workers,
-			Filter: func(info *CleanupInfo) bool {
-				return false
-			},
-			ProgressCallback: func(processed, total int64, current *TenantCount) bool {
-				count++
-				return true
-			},
-		})
-		if err != nil {
-			t.Fatalf("cleanup with %d workers: %v", workers, err)
-		}
-		if count == 0 {
-			t.Fatalf("expected progress callback with %d workers", workers)
-		}
-	}
-}
-
-func TestCountStoreBeforeCleanup(t *testing.T) {
-	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a/d1", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	putTestBytes(t, store, "tenant-a", "d1/file1", []byte("content1"))
-	putTestBytes(t, store, "tenant-a", "d1/file2", []byte("content2"))
-
-	ctx, cancel := context.WithTimeout(testContext(t), 10*time.Second)
-	defer cancel()
-
-	counts, err := store.CountStoreBeforeCleanup(ctx, func(info *CleanupInfo) bool {
-		return info.Inode.Kind == fileKindFile
-	})
-	if err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if counts["files"] != 2 {
-		t.Fatalf("expected 2 files, got %d", counts["files"])
-	}
-}
-
-func TestCleanupStoreNilFilter(t *testing.T) {
-	store := openTestStore(t)
-	defer store.Close()
-
-	if err := store.MkdirAll("tenant-a/d1", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	putTestBytes(t, store, "tenant-a", "d1/file1", []byte("content1"))
-
-	ctx, cancel := context.WithTimeout(testContext(t), 10*time.Second)
-	defer cancel()
-
-	err := store.CleanupStore(ctx, &CleanupOptions{
-		Workers: 2,
-		Filter:  nil,
-	})
-	if err != nil {
-		t.Fatalf("cleanup with nil filter: %v", err)
+	if err := store.CleanupStore(ctx, &CleanupOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
 	}
 }

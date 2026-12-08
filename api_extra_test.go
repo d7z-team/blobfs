@@ -74,12 +74,31 @@ func TestPublicAPINilContextAndErrorCases(t *testing.T) {
 	}
 }
 
-func TestStableErrorsUseStandardErrorsOnlyWhenExact(t *testing.T) {
-	if errMetadataLogClosed != fs.ErrClosed {
-		t.Fatalf("metadata log closed error = %v, want fs.ErrClosed", errMetadataLogClosed)
+func TestObjectReaderInfoPreservesSnapshot(t *testing.T) {
+	store := openTestStore(t)
+	ctx := testContext(t)
+	if _, err := store.Put(ctx, "tenant-a", "file", bytes.NewReader([]byte("content")), map[string]string{"version": "original"}); err != nil {
+		t.Fatal(err)
 	}
-	if errManifestNotFound != fs.ErrNotExist {
-		t.Fatalf("manifest not found error = %v, want fs.ErrNotExist", errManifestNotFound)
+	reader, err := store.OpenObject(ctx, "tenant-a", "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	info := reader.Info()
+	info.Options["version"] = "caller"
+	if got := reader.Info().Options["version"]; got != "original" {
+		t.Fatalf("reader metadata changed through returned map: %q", got)
+	}
+	if _, err := store.UpdateMetadata(ctx, "tenant-a", "file", map[string]string{"version": "updated"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reader.Info().Options["version"]; got != "original" {
+		t.Fatalf("reader snapshot changed after metadata update: %q", got)
+	}
+	current, err := store.StatObject(ctx, "tenant-a", "file")
+	if err != nil || current.Options["version"] != "updated" {
+		t.Fatalf("current metadata: %+v, %v", current, err)
 	}
 }
 
@@ -335,7 +354,7 @@ func TestBlobVFSFileCloseReportsCleanSessionCloseError(t *testing.T) {
 	}
 }
 
-func TestVFSFileCloseCommitFailureCanRetry(t *testing.T) {
+func TestVFSWALFailureRequiresReopen(t *testing.T) {
 	fsys := &faultFS{Fs: afero.NewMemMapFs()}
 	store, err := OpenFS(fsys, "/blobfs", testConfig())
 	if err != nil {
@@ -360,11 +379,22 @@ func TestVFSFileCloseCommitFailureCanRetry(t *testing.T) {
 	if vfsFile.closed || vfsFile.session == nil {
 		t.Fatalf("failed close should keep session for retry: closed=%v session=%v", vfsFile.closed, vfsFile.session)
 	}
-	if err := file.Close(); err != nil {
-		t.Fatalf("retry close: %v", err)
+	if err := file.Close(); !errors.Is(err, errInjectedFSFault) {
+		t.Fatalf("retry should require reopen: %v", err)
 	}
-	if got := readTestBytes(t, store, "tenant-a", "retry/blob"); string(got) != "retry payload" {
-		t.Fatalf("retry content = %q", got)
+	if err := store.Close(); !errors.Is(err, errInjectedFSFault) {
+		t.Fatalf("close failed WAL: %v", err)
+	}
+	if openWriteSessionCount(store) != 0 {
+		t.Fatal("store close leaked session")
+	}
+	reopened, err := OpenFS(fsys, "/blobfs", testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.StatObject(testContext(t), "tenant-a", "retry/blob"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("failed write became visible: %v", err)
 	}
 }
 

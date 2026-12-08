@@ -2,11 +2,13 @@ package blobfs
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 )
 
+// ImpactOptions selects objects by namespace, storage references, or degraded state.
 type ImpactOptions struct {
 	TenantID     string
 	Prefix       string
@@ -16,6 +18,7 @@ type ImpactOptions struct {
 	OnlyDegraded bool
 }
 
+// ImpactedObject describes one affected file and its missing storage references.
 type ImpactedObject struct {
 	TenantID        string
 	Path            string
@@ -27,6 +30,7 @@ type ImpactedObject struct {
 	MissingSegments []string
 }
 
+// ImpactReport summarizes the selected files, tenants, chunks, and segments.
 type ImpactReport struct {
 	AffectedTenants  []string
 	AffectedObjects  []ImpactedObject
@@ -39,6 +43,7 @@ type ImpactReport struct {
 	GeneratedAt      time.Time
 }
 
+// AssessImpact reports matching objects and their storage footprint from metadata.
 func (s *Store) AssessImpact(ctx context.Context, opts ImpactOptions) (*ImpactReport, error) {
 	if err := s.beginOp(ctx); err != nil {
 		return nil, err
@@ -77,7 +82,7 @@ func (s *Store) assessImpactLocked(opts ImpactOptions) *ImpactReport {
 			continue
 		}
 		manifest := s.meta.Manifests[inode.ManifestID]
-		if manifest == nil || !manifestVisibleState(manifest.State) {
+		if manifest == nil || (manifest.State != manifestStateActive && manifest.State != manifestStateDegraded) {
 			continue
 		}
 
@@ -109,10 +114,10 @@ func (s *Store) assessImpactLocked(opts ImpactOptions) *ImpactReport {
 		}
 		sort.Strings(object.MissingChunks)
 		sort.Strings(object.MissingSegments)
-		if opts.ChunkID != "" && !containsString(object.MissingChunks, opts.ChunkID) {
+		if opts.ChunkID != "" && !slices.Contains(object.MissingChunks, opts.ChunkID) {
 			continue
 		}
-		if opts.SegmentID != "" && !containsString(object.MissingSegments, opts.SegmentID) {
+		if opts.SegmentID != "" && !slices.Contains(object.MissingSegments, opts.SegmentID) {
 			continue
 		}
 		if len(object.MissingChunks) == 0 && len(object.MissingSegments) == 0 && inode.State != fileStateDegraded {
@@ -248,13 +253,4 @@ func (s *Store) degradeIssuesLocked(issues []CheckIssue, now int64, ops *[]metaO
 		next.DegradedReason = reason
 		*ops = append(*ops, metaOp{Type: "put_inode", Inode: next})
 	}
-}
-
-func containsString(items []string, want string) bool {
-	for _, item := range items {
-		if item == want {
-			return true
-		}
-	}
-	return false
 }

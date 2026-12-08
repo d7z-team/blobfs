@@ -51,7 +51,8 @@ func (f *blobVFSFile) close(syncDirty bool) error {
 	var err error
 	if syncDirty {
 		err = f.syncLocked()
-		if err != nil && f.session != nil && !isTerminalVFSCommitError(err) {
+		terminal := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrClosed)
+		if err != nil && f.session != nil && !terminal {
 			f.mu.Unlock()
 			return err
 		}
@@ -87,10 +88,6 @@ func (f *blobVFSFile) close(syncDirty bool) error {
 
 func (f *blobVFSFile) forceCloseFromStore() error {
 	return f.close(false)
-}
-
-func isTerminalVFSCommitError(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrClosed)
 }
 
 func (f *blobVFSFile) Read(p []byte) (int, error) {

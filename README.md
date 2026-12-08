@@ -1,7 +1,7 @@
 # BlobFS
 
 [![CI](https://github.com/d7z-team/blobfs/actions/workflows/ci.yml/badge.svg)](https://github.com/d7z-team/blobfs/actions/workflows/ci.yml)
-[![Go Version](https://img.shields.io/badge/go-1.23-00ADD8?logo=go)](https://go.dev/dl/)
+[![Go Version](https://img.shields.io/badge/go-1.23.3-00ADD8?logo=go)](https://go.dev/dl/)
 [![Go Reference](https://pkg.go.dev/badge/gopkg.d7z.net/blobfs.svg)](https://pkg.go.dev/gopkg.d7z.net/blobfs)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
@@ -13,10 +13,11 @@ BlobFS is a local content-addressed storage library for Go. It stores file data 
 - FastCDC-style streaming chunking for large files.
 - Tenant-scoped or global deduplication.
 - Append-only segment storage with zstd compression and CRC32C records.
-- Metadata transaction log, checkpoints, and explicit recovery APIs.
+- Metadata transaction log, validated v2 sharded checkpoints, and recovery APIs.
 - Tombstone deletes, mark/sweep GC, and segment compaction.
 - Range reads, metadata-only updates, and explicit directory records.
 - `afero.Fs` and tenant-rooted `io/fs` support.
+- Atomic object lease reservation, snapshot walks, and generation-checked file cleanup.
 
 ## Install
 
@@ -24,7 +25,7 @@ BlobFS is a local content-addressed storage library for Go. It stores file data 
 go get gopkg.d7z.net/blobfs
 ```
 
-BlobFS requires Go 1.23 or newer.
+BlobFS requires Go 1.23.3 or newer.
 
 ## Quick Start
 
@@ -93,6 +94,10 @@ repair, err := store.Repair(ctx, blobfs.RepairOptions{DryRun: true})
 
 `Store` implements `afero.Fs`, so existing afero helpers can use tenant-prefixed paths such as `tenant-a/docs/file.txt`. `TenantFS(tenantID)` exposes a read-only `io/fs` view rooted at one tenant.
 
+`WalkAll` and `WalkTenant` expose exported `WalkResult` snapshots with tenant-relative paths. `CleanupStore` and `CountStoreBeforeCleanup` select regular files using the same filter information; dry-run evaluates filters without deleting files. Cleanup checks inode identity and generation before deletion. Progress callbacks run serially; walk, filter, and error callbacks can run concurrently.
+
+A write error can occur after its transaction has reached the log. Put and GC retain possibly referenced segment files so recovery can resolve the result. WAL I/O failures block further metadata writes and checkpointing until the store is reopened; existing committed snapshots remain readable. Background GC is disabled by default.
+
 ## Documentation
 
 See [DOCS.md](./DOCS.md) for storage layout, metadata design, GC, recovery, VFS semantics, and configuration details.
@@ -100,11 +105,14 @@ See [DOCS.md](./DOCS.md) for storage layout, metadata design, GC, recovery, VFS 
 ## Test
 
 ```sh
-make lint
-make test
+make fmt lint test
 make race
 make cover
+make vet
+go test -run '^$' -bench . -benchmem ./...
 ```
+
+Lint is pinned to golangci-lint v2.6.0; use a compatible Go toolchain (validated with Go 1.25.3, selectable with `GOTOOLCHAIN=go1.25.3`).
 
 ## License
 

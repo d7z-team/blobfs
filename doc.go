@@ -15,6 +15,15 @@
 // Namespace operations make paths visible or unreachable immediately, while
 // unreachable metadata and physical segment files are reclaimed by GC.
 //
+// WalkAll and WalkTenant visit exported WalkResult snapshots. CleanupStore
+// selects regular files from a snapshot and checks inode generation before
+// deleting them. Cleanup progress callbacks are serialized.
+//
+// Metadata uses v2 sharded checkpoints and a transaction log. Open truncates
+// crash-torn tails before appending. WAL I/O failures require reopening the
+// store before further writes; uncertain transactions keep their segment files
+// for replay. A returned write error does not necessarily mean rollback.
+//
 // A minimal object workflow:
 //
 //	ctx := context.Background()

@@ -158,7 +158,7 @@ func (w *segmentBatchWriter) finish() error {
 		}
 		staging := w.store.stagingSegmentPath(seg)
 		final := w.store.segmentPath(seg)
-		if err := w.store.fs.MkdirAll(filepath.Dir(final), 0o755); err != nil {
+		if err := mkdirAllSync(w.store.fs, filepath.Dir(final), 0o755); err != nil {
 			return errors.Join(err, w.removePublished(published))
 		}
 		if err := w.store.fs.Rename(staging, final); err != nil {
@@ -200,6 +200,31 @@ func syncDir(fs afero.Fs, dir string) error {
 	return errors.Join(file.Sync(), file.Close())
 }
 
+// Persist every new directory entry, including parents created by MkdirAll.
+func mkdirAllSync(fs afero.Fs, dir string, perm os.FileMode) error {
+	var missing []string
+	for path := filepath.Clean(dir); ; path = filepath.Dir(path) {
+		if _, err := fs.Stat(path); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		missing = append(missing, path)
+		if filepath.Dir(path) == path {
+			break
+		}
+	}
+	if err := fs.MkdirAll(dir, perm); err != nil {
+		return err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := syncDir(fs, filepath.Dir(missing[i])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *segmentBatchWriter) cleanup() {
 	if w.current != nil {
 		_ = w.current.file.Close()
@@ -215,10 +240,6 @@ func segmentRelativePath(seq int64) string {
 	first := slot / segmentFanout / segmentFanout
 	second := (slot / segmentFanout) % segmentFanout
 	return filepath.Join(fmt.Sprintf("%04d", first), fmt.Sprintf("%04d", second), fmt.Sprintf("%016d.blob", seq))
-}
-
-func sscanfSegmentID(id string, seq *int64) (int, error) {
-	return fmt.Sscanf(id, "%d", seq)
 }
 
 func makeRecordHeader(chunkID string, rawSize, storedSize int64, checksum uint32) []byte {

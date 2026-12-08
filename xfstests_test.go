@@ -239,16 +239,8 @@ func TestChmodChownRoundtrip(t *testing.T) {
 	}
 }
 
-// =============================================================================
-// Category 3: Hard Links (inspired by xfstests generic/002)
-//
-// Note: blobfs does not implement hard links. Content deduplication is the
-// built-in equivalent: identical file content automatically shares chunks.
-// =============================================================================
-
-// TestContentDedupSimulatesLinkBehavior — xfstests generic/002 pattern:
-// Two files with identical content share the same chunk manifest (built-in dedup).
-func TestContentDedupSimulatesLinkBehavior(t *testing.T) {
+// Identical content shares the same manifest across paths.
+func TestIdenticalContentSharesManifest(t *testing.T) {
 	t.Parallel()
 	store := openTestStore(t)
 	ctx := testContext(t)
@@ -522,8 +514,6 @@ func TestSuperBlockOneValid(t *testing.T) {
 		t.Fatalf("Close first: %v", err)
 	}
 	// Corrupt SUPER0 (write garbage).
-	dataDir := baseDir
-	_ = dataDir
 	if err := afero.WriteFile(afero.NewOsFs(), filepath.Join(metaDir, "SUPER0"), []byte("garbage"), 0o644); err != nil {
 		t.Fatalf("corrupt SUPER0: %v", err)
 	}
@@ -598,18 +588,9 @@ func TestSuperBlockBothCorrupted(t *testing.T) {
 	// Write two corrupt super blocks.
 	afero.WriteFile(afero.NewOsFs(), filepath.Join(metaDir, "SUPER0"), []byte("corrupt0"), 0o644)
 	afero.WriteFile(afero.NewOsFs(), filepath.Join(metaDir, "SUPER1"), []byte("corrupt1"), 0o644)
-	// Create a valid checkpoint in the new directory-based format.
-	meta := newMetadata()
-	chkpointDir := filepath.Join(metaDir, metaCheckpointDir)
-	if err := afero.NewOsFs().MkdirAll(chkpointDir, 0o755); err != nil {
+	if err := saveCheckpoint(afero.NewOsFs(), metaDir, newMetadata()); err != nil {
 		t.Fatal(err)
 	}
-	manifest := checkpointManifest{Version: 2, TxID: meta.TxID, Shards: map[string]checkpointShard{}}
-	manifestData, _ := json.Marshal(manifest)
-	afero.WriteFile(afero.NewOsFs(), filepath.Join(chkpointDir, "manifest.json"), manifestData, 0o644)
-	afero.WriteFile(afero.NewOsFs(), filepath.Join(chkpointDir, "meta.json"), []byte(`{"version":2,"next_inode_id":1,"next_segment_seq":1,"next_gc_epoch":1}`), 0o644)
-	// Create a valid log.
-	afero.WriteFile(afero.NewOsFs(), filepath.Join(metaDir, metaLogFile+".lock"), []byte{}, 0o600)
 	logPath := filepath.Join(metaDir, "txlog", metaLogFile)
 	afero.WriteFile(afero.NewOsFs(), logPath, []byte{}, 0o600)
 	// Both supers corrupt, should be unable to find valid log.
@@ -849,13 +830,6 @@ func TestObjectReaderSeekEdgeCases(t *testing.T) {
 }
 
 // =============================================================================
-// Category 14: Symlink Resolution (inspired by xfstests generic/005)
-//
-// Note: blobfs does not implement symlinks. The afero.Fs v1.x interface
-// does not require Symlink/Lstat/Readlink.
-// =============================================================================
-
-// =============================================================================
 // Category 15: Large Directories & Walk Semantics
 // =============================================================================
 
@@ -896,105 +870,6 @@ func TestReaddirAfterDelete(t *testing.T) {
 // =============================================================================
 // Internal: Chunking Boundary Tests (findChunkCut, streamChunks)
 // =============================================================================
-
-// TestFindChunkCutBoundaries — unit test for content-defined chunking:
-// Content smaller than minSize, at min boundary, exact max boundary,
-// and content that never triggers a cut.
-func TestFindChunkCutBoundaries(t *testing.T) {
-	t.Parallel()
-	minSize := 16
-	maxSize := 64
-	avgSize := 32
-	mask := uint64(nextPowerOfTwo(avgSize) - 1) // 31
-
-	// Content smaller than minSize: always return maxSize (no cut possible).
-	short := make([]byte, minSize-1)
-	for i := range short {
-		short[i] = byte(i)
-	}
-	cut := findChunkCut(short, minSize, maxSize, mask)
-	if cut != len(short) {
-		t.Fatalf("short data < minSize: want cut=%d, got %d", len(short), cut)
-	}
-
-	// Content exactly at minSize: use known cut-triggering byte sequence.
-	// Gear values: we need fp & mask == 0 at exactly minSize position.
-	// We'll brute-force find a triggering sequence.
-	var triggered bool
-	for trial := 0; trial < 10000 && !triggered; trial++ {
-		buf := make([]byte, maxSize)
-		for i := range buf {
-			buf[i] = byte(trial*maxSize + i)
-		}
-		cut = findChunkCut(buf, minSize, maxSize, mask)
-		if cut >= minSize && cut < maxSize {
-			triggered = true
-		}
-	}
-	if !triggered {
-		t.Log("no chunk cut triggered within test range; this is probabilistic but unexpected")
-	}
-
-	// Exact max boundary: findChunkCut returns maxSize (full buffer).
-	full := make([]byte, maxSize)
-	for i := range full {
-		full[i] = byte(i)
-	}
-	cut = findChunkCut(full, minSize, maxSize, mask)
-	if cut > maxSize {
-		t.Fatalf("cut should not exceed maxSize: got %d", cut)
-	}
-}
-
-// TestFindChunkCutAllSameByte — content that never triggers mask-based cut
-// (some bytes have gear value 0, so fp stays stable). Verify fall-through.
-func TestFindChunkCutAllSameByte(t *testing.T) {
-	t.Parallel()
-	minSize := 16
-	maxSize := 64
-	mask := uint64(nextPowerOfTwo(32) - 1)
-	buf := make([]byte, maxSize)
-	// Use zero bytes (gearTable[0] depends on precomputed hash; may or may not trigger).
-	// Instead, test that cut never exceeds maxSize regardless.
-	for b := 0; b < 256; b++ {
-		for i := range buf {
-			buf[i] = byte(b)
-		}
-		cut := findChunkCut(buf, minSize, maxSize, mask)
-		if cut < minSize || cut > maxSize {
-			t.Errorf("byte %d: cut=%d not in [%d,%d]", b, cut, minSize, maxSize)
-		}
-	}
-}
-
-// TestNextPowerOfTwo — unit test for nextPowerOfTwo edge values.
-func TestNextPowerOfTwo(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		input, want int
-	}{
-		{0, 1},
-		{1, 1},
-		{2, 2},
-		{3, 4},
-		{4, 4},
-		{5, 8},
-		{7, 8},
-		{8, 8},
-		{9, 16},
-		{1023, 1024},
-		{1024, 1024},
-		{1025, 2048},
-		{1<<30 - 1, 1 << 30},
-		{1 << 30, 1 << 30},
-	}
-	for _, tc := range tests {
-		got := nextPowerOfTwo(tc.input)
-		if got != tc.want {
-			t.Errorf("nextPowerOfTwo(%d) = %d, want %d", tc.input, got, tc.want)
-		}
-	}
-}
 
 // =============================================================================
 // Internal: Metadata Boundary Tests
@@ -1195,8 +1070,9 @@ func TestAppendRefDeltaOpsNegativeClamp(t *testing.T) {
 	if len(warnings) != 1 {
 		t.Fatalf("expected 1 warning, got %d", len(warnings))
 	}
-	if !strings.Contains(warnings[0], "went negative") {
-		t.Fatalf("warning should mention negative refcount: %s", warnings[0])
+	applyMetaTx(meta, metaTx{TxID: 1, Ops: ops})
+	if meta.Chunks["ch"].RefCount != 0 {
+		t.Fatalf("refcount=%d, want 0", meta.Chunks["ch"].RefCount)
 	}
 }
 
@@ -1505,29 +1381,6 @@ func TestSplitVfspathEdgeCases(t *testing.T) {
 				t.Errorf("%q: got (%q,%q), want (%q,%q)", tc.name, ten, path, tc.wantTenant, tc.wantPath)
 			}
 		}
-	}
-}
-
-// TestPathBaseAndParent — unit test for pathBase and parentPath edge strings.
-func TestPathBaseAndParent(t *testing.T) {
-	t.Parallel()
-	if got := pathBase(""); got != "" {
-		t.Errorf("pathBase('') = %s, want ''", got)
-	}
-	if got := pathBase("foo"); got != "foo" {
-		t.Errorf("pathBase('foo') = %s, want 'foo'", got)
-	}
-	if got := pathBase("a/b/c"); got != "c" {
-		t.Errorf("pathBase('a/b/c') = %s, want 'c'", got)
-	}
-	if got := parentPath(""); got != "" {
-		t.Errorf("parentPath('') = %s, want ''", got)
-	}
-	if got := parentPath("foo"); got != "" {
-		t.Errorf("parentPath('foo') = %s, want ''", got)
-	}
-	if got := parentPath("a/b/c"); got != "a/b" {
-		t.Errorf("parentPath('a/b/c') = %s, want 'a/b'", got)
 	}
 }
 

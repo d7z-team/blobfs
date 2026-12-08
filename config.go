@@ -3,6 +3,7 @@ package blobfs
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -136,6 +137,12 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.Chunking.MaxSize == 0 {
 		cfg.Chunking.MaxSize = def.Chunking.MaxSize
 	}
+	if cfg.GC.DefaultLeaseTTL == 0 {
+		cfg.GC.DefaultLeaseTTL = def.GC.DefaultLeaseTTL
+	}
+	if cfg.GC.MaxConcurrentLeases == 0 {
+		cfg.GC.MaxConcurrentLeases = def.GC.MaxConcurrentLeases
+	}
 	if emptyGC {
 		cfg.GC = def.GC
 		return cfg
@@ -187,14 +194,20 @@ func validateConfig(cfg Config) error {
 	if cfg.Chunking.MinSize <= 0 || cfg.Chunking.AvgSize <= 0 || cfg.Chunking.MaxSize <= 0 {
 		return errors.New("chunk sizes must be positive")
 	}
+	if cfg.Chunking.MaxSize > math.MaxInt-chunkReadBufferSize {
+		return errors.New("chunk size exceeds supported buffer capacity")
+	}
 	if cfg.Chunking.MinSize > cfg.Chunking.AvgSize || cfg.Chunking.AvgSize > cfg.Chunking.MaxSize {
 		return errors.New("chunk sizes must satisfy min <= avg <= max")
 	}
 	if cfg.GC.CandidateConfirmCycles <= 0 {
 		return errors.New("candidate confirm cycles must be positive")
 	}
-	if cfg.GC.CompactGarbageRatio <= 0 || cfg.GC.CompactGarbageRatio > 1 {
+	if cfg.GC.CompactGarbageRatio <= 0 || cfg.GC.CompactGarbageRatio > 1 || math.IsNaN(cfg.GC.CompactGarbageRatio) {
 		return errors.New("compact garbage ratio must be within (0, 1]")
+	}
+	if cfg.GC.DefaultLeaseTTL < time.Minute || cfg.GC.MaxConcurrentLeases <= 0 {
+		return errors.New("lease TTL must be at least one minute and lease limit must be positive")
 	}
 	if cfg.GC.BackgroundGCInterval < 0 {
 		return errors.New("background gc interval must be non-negative")

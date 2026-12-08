@@ -21,18 +21,23 @@ var (
 
 type faultFS struct {
 	afero.Fs
-	mu             sync.Mutex
-	writeSuffix    string
-	writeFailures  int
-	syncSuffix     string
-	syncFailures   int
-	renameContains string
-	renameSkips    int
-	renameFailures int
-	removeContains string
-	removeSkips    int
-	removeFailures int
-	closeFaults    map[string]int
+	mu               sync.Mutex
+	writeSuffix      string
+	writeFailures    int
+	syncSuffix       string
+	syncFailures     int
+	syncSkips        int
+	truncateFailures int
+	writeHook        func(string, []byte)
+	trace            bool
+	events           []string
+	renameContains   string
+	renameSkips      int
+	renameFailures   int
+	removeContains   string
+	removeSkips      int
+	removeFailures   int
+	closeFaults      map[string]int
 }
 
 func (f *faultFS) failWritesTo(suffix string, count int) {
@@ -42,8 +47,11 @@ func (f *faultFS) failWritesTo(suffix string, count int) {
 	f.mu.Unlock()
 }
 
-func (f *faultFS) failSyncsTo(suffix string, count int) {
+func (f *faultFS) failSyncsTo(suffix string, count int) { f.failSyncsToAfter(suffix, 0, count) }
+
+func (f *faultFS) failSyncsToAfter(suffix string, skip, count int) {
 	f.mu.Lock()
+	f.syncSkips = skip
 	f.syncSuffix = filepath.ToSlash(suffix)
 	f.syncFailures = count
 	f.mu.Unlock()
@@ -99,6 +107,7 @@ func (f *faultFS) Open(name string) (afero.File, error) {
 }
 
 func (f *faultFS) Rename(oldname, newname string) error {
+	f.recordEvent("rename", newname)
 	f.mu.Lock()
 	matches := strings.Contains(filepath.ToSlash(oldname), f.renameContains) || strings.Contains(filepath.ToSlash(newname), f.renameContains)
 	fail := false
@@ -118,6 +127,22 @@ func (f *faultFS) Rename(oldname, newname string) error {
 }
 
 func (f *faultFS) Remove(name string) error {
+	f.recordEvent("remove", name)
+	if f.consumeRemoveFault(name) {
+		return errInjectedFSFault
+	}
+	return f.Fs.Remove(name)
+}
+
+func (f *faultFS) RemoveAll(name string) error {
+	f.recordEvent("remove-all", name)
+	if f.consumeRemoveFault(name) {
+		return errInjectedFSFault
+	}
+	return f.Fs.RemoveAll(name)
+}
+
+func (f *faultFS) consumeRemoveFault(name string) bool {
 	f.mu.Lock()
 	matches := strings.Contains(filepath.ToSlash(name), f.removeContains)
 	fail := false
@@ -131,9 +156,17 @@ func (f *faultFS) Remove(name string) error {
 	}
 	f.mu.Unlock()
 	if fail {
-		return errInjectedFSFault
+		return true
 	}
-	return f.Fs.Remove(name)
+	return false
+}
+
+func (f *faultFS) recordEvent(op, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.trace {
+		f.events = append(f.events, op+":"+filepath.ToSlash(name))
+	}
 }
 
 func (f *faultFS) consumeWriteFault(name string) bool {
@@ -149,6 +182,10 @@ func (f *faultFS) consumeWriteFault(name string) bool {
 func (f *faultFS) consumeSyncFault(name string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if strings.HasSuffix(name, f.syncSuffix) && f.syncSkips > 0 {
+		f.syncSkips--
+		return false
+	}
 	if f.syncFailures > 0 && strings.HasSuffix(name, f.syncSuffix) {
 		f.syncFailures--
 		return true
@@ -175,6 +212,13 @@ type faultFile struct {
 }
 
 func (f *faultFile) Write(p []byte) (int, error) {
+	f.fs.recordEvent("write", f.name)
+	f.fs.mu.Lock()
+	hook := f.fs.writeHook
+	f.fs.mu.Unlock()
+	if hook != nil {
+		hook(f.name, p)
+	}
 	if f.fs.consumeWriteFault(f.name) {
 		return 0, errInjectedFSFault
 	}
@@ -182,10 +226,37 @@ func (f *faultFile) Write(p []byte) (int, error) {
 }
 
 func (f *faultFile) Sync() error {
+	f.fs.recordEvent("sync", f.name)
 	if f.fs.consumeSyncFault(f.name) {
 		return errInjectedFSFault
 	}
 	return f.File.Sync()
+}
+
+func (f *faultFile) Truncate(size int64) error {
+	f.fs.mu.Lock()
+	fail := f.fs.truncateFailures > 0
+	if fail {
+		f.fs.truncateFailures--
+	}
+	f.fs.mu.Unlock()
+	if fail {
+		return errInjectedFSFault
+	}
+	return f.File.Truncate(size)
+}
+
+func openFaultStore(t *testing.T) (*faultFS, *Store) {
+	t.Helper()
+	fsys := &faultFS{Fs: afero.NewMemMapFs()}
+	cfg := testConfig()
+	cfg.GC.BackgroundGCInterval = 0
+	store, err := OpenFS(fsys, "/blobfs", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return fsys, store
 }
 
 func (f *faultFile) Close() error {
@@ -216,15 +287,25 @@ func countRegularFiles(t *testing.T, fsys afero.Fs, root string) int {
 
 func simulateCrashWithoutCheckpoint(t *testing.T, store *Store) {
 	t.Helper()
-	if store.metaLog != nil {
-		_ = store.metaLog.Close()
-	}
-	if store.lockFile != nil {
-		_ = store.lockFile.Close()
-	}
-	if err := store.fs.Remove(store.lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("remove lock: %v", err)
-	}
+	store.closeOnce.Do(func() {
+		store.lifeMu.Lock()
+		store.closing = true
+		store.cancel()
+		close(store.closed)
+		store.lifeMu.Unlock()
+		store.bgWG.Wait()
+		store.opWG.Wait()
+		_ = store.closeHandles()
+		if store.metaLog != nil {
+			_ = store.metaLog.Close()
+		}
+		if store.lockFile != nil {
+			_ = store.lockFile.Close()
+		}
+		if err := store.fs.Remove(store.lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("remove lock: %v", err)
+		}
+	})
 }
 
 func TestStoreCloseJoinsMetadataLogLockAndRemoveErrors(t *testing.T) {
@@ -274,7 +355,7 @@ func TestSystemFaultMetadataWriteFailureIsNotPublishedAfterReopen(t *testing.T) 
 	if _, err := store.OpenObject(testContext(t), "tenant-a", "faults/blob"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("failed put became visible before reopen: %v", err)
 	}
-	if err := store.Close(); err != nil {
+	if err := store.Close(); !errors.Is(err, errInjectedFSFault) {
 		t.Fatalf("close: %v", err)
 	}
 	reopened, err := OpenFS(fsys, "/blobfs", testConfig())

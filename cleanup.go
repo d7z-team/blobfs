@@ -2,186 +2,117 @@ package blobfs
 
 import (
 	"context"
-	"runtime"
+	"errors"
+	"io/fs"
 	"sync"
 	"time"
 )
 
+// CleanupOptions controls snapshot selection, deletion, and progress reporting.
+type CleanupOptions struct {
+	Workers          int
+	BatchSize        int
+	Filter           func(*CleanupInfo) bool
+	ErrorHandler     func(error, *CleanupInfo)
+	ProgressCallback func(processed, total int64, current *TenantCount) bool
+	DryRun           bool
+}
+
+// CleanupInfo describes one file snapshot passed to cleanup callbacks.
+type CleanupInfo struct {
+	TenantID  string
+	Path      string
+	Inode     inodeRecord
+	Depth     int
+	Size      int64
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	State     string
+}
+
+// CleanupStore removes matching file objects from a namespace snapshot.
+// Directories are traversed but never removed. DryRun evaluates the same filter.
+// ProgressCallback is serialized; Filter and ErrorHandler may run concurrently.
+// Errors are reported per object and the first execution error is returned.
 func (s *Store) CleanupStore(ctx context.Context, opts *CleanupOptions) error {
 	if err := s.beginOp(ctx); err != nil {
 		return err
 	}
 	defer s.endOp()
-
 	if opts == nil {
 		opts = &CleanupOptions{}
 	}
-	workers := opts.Workers
-	if workers <= 0 {
-		workers = runtime.NumCPU()
+	snapshot, err := s.takeWalkSnapshot(ctx, "", false)
+	if err != nil {
+		return err
 	}
-	batchSize := opts.BatchSize
-	if batchSize <= 0 {
-		batchSize = 10000
-	}
-
-	filter := opts.Filter
-	if filter == nil {
-		filter = func(*CleanupInfo) bool { return false }
-	}
-
-	snapshot := s.takeWalkSnapshot()
-	tenantIDs := make([]string, 0, len(snapshot.tenants))
-	for tenantID := range snapshot.tenants {
-		tenantIDs = append(tenantIDs, tenantID)
-	}
-
-	type cleanupTask struct {
-		info CleanupInfo
-	}
-	tasks := make(chan cleanupTask, batchSize)
-	var wg sync.WaitGroup
-
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for task := range tasks {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-					if !opts.DryRun && filter(&task.info) {
-						if opts.ErrorHandler != nil {
-							err := s.DeleteObject(ctx, task.info.TenantID, task.info.Path)
-							if err != nil {
-								opts.ErrorHandler(err, &task.info)
-							}
-						} else {
-							_ = s.DeleteObject(ctx, task.info.TenantID, task.info.Path)
-						}
-					}
-				}
-			}
-		}()
-	}
-
-	var progressMu sync.Mutex
+	var callbackMu sync.Mutex
+	var firstError sync.Once
+	var executionErr error
 	var processed int64
-	total := int64(len(snapshot.inodes))
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		defer close(tasks)
-
-		var producers sync.WaitGroup
-		for _, tenantID := range tenantIDs {
-			producers.Add(1)
-			go func(tid string) {
-				defer producers.Done()
-				rootID := snapshot.tenants[tid]
-				if rootID == 0 {
-					return
-				}
-
-				type queueItem struct {
-					inodeID uint64
-					path    string
-					depth   int
-				}
-				queue := []queueItem{{inodeID: rootID, path: "", depth: 0}}
-				visited := map[uint64]struct{}{}
-
-				for len(queue) > 0 {
-					select {
-					case <-ctx.Done():
-						return
-					default:
-					}
-
-					item := queue[0]
-					queue = queue[1:]
-					if _, ok := visited[item.inodeID]; ok {
-						continue
-					}
-					visited[item.inodeID] = struct{}{}
-
-					inode, ok := snapshot.inodes[item.inodeID]
-					if !ok || !inodeVisibleState(inode.State) {
-						continue
-					}
-
-					info := CleanupInfo{
-						TenantID:  tid,
-						Path:      item.path,
-						Inode:     inode,
-						Depth:     item.depth,
-						Size:      inode.Size,
-						CreatedAt: time.Unix(0, inode.CreatedAt),
-						UpdatedAt: time.Unix(0, inode.UpdatedAt),
-						State:     inode.State,
-					}
-
-					progressMu.Lock()
-					processed++
-					currentProcessed := processed
-					currentTenant := tid
-					progressMu.Unlock()
-
-					current := &TenantCount{TenantID: currentTenant, TotalInodes: currentProcessed}
-
-					if opts.ProgressCallback != nil {
-						if !opts.ProgressCallback(currentProcessed, total, current) {
-							return
-						}
-					}
-
-					select {
-					case tasks <- cleanupTask{info: info}:
-					case <-ctx.Done():
-						return
-					}
-
-					if inode.Kind == fileKindDir {
-						for _, childID := range snapshot.dirEntries[item.inodeID] {
-							queue = append(queue, queueItem{inodeID: childID, path: "", depth: item.depth + 1})
-						}
-					}
-				}
-			}(tenantID)
+	stopped := false
+	err = dispatchWalk(ctx, snapshot, func(result WalkResult) bool {
+		if opts.ProgressCallback != nil {
+			callbackMu.Lock()
+			if stopped {
+				callbackMu.Unlock()
+				return false
+			}
+			processed++
+			current := *snapshot.counts[result.TenantID]
+			stopped = !opts.ProgressCallback(processed, int64(len(snapshot.entries)), &current)
+			proceed := !stopped
+			callbackMu.Unlock()
+			if !proceed {
+				return false
+			}
 		}
-		producers.Wait()
-	}()
-
-	wg.Wait()
-	return ctx.Err()
+		info := selectCleanupObject(result, opts.Filter)
+		if info == nil || opts.DryRun {
+			return true
+		}
+		err := s.deleteObject(ctx, info.TenantID, info.Path, &result.Inode)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			firstError.Do(func() { executionErr = err })
+			if opts.ErrorHandler != nil {
+				opts.ErrorHandler(err, info)
+			}
+		}
+		return true
+	}, normalizeWalkOptions(&WalkOptions{Workers: opts.Workers, BatchSize: opts.BatchSize}))
+	return errors.Join(executionErr, err)
 }
 
+// selectCleanupObject keeps dry-run, execution, and estimation filters identical.
+func selectCleanupObject(result WalkResult, filter func(*CleanupInfo) bool) *CleanupInfo {
+	if result.Inode.Kind != fileKindFile || filter == nil {
+		return nil
+	}
+	info := &CleanupInfo{TenantID: result.TenantID, Path: result.Path, Inode: result.Inode, Depth: result.Depth, Size: result.Inode.Size, CreatedAt: time.Unix(0, result.Inode.CreatedAt), UpdatedAt: time.Unix(0, result.Inode.UpdatedAt), State: result.Inode.State}
+	if !filter(info) {
+		return nil
+	}
+	return info
+}
+
+// CountStoreBeforeCleanup counts matching file objects with the same complete
+// filter information as CleanupStore.
 func (s *Store) CountStoreBeforeCleanup(ctx context.Context, filter func(*CleanupInfo) bool) (map[string]int64, error) {
 	if err := s.beginOp(ctx); err != nil {
 		return nil, err
 	}
 	defer s.endOp()
-
-	if filter == nil {
-		filter = func(*CleanupInfo) bool { return false }
+	snapshot, err := s.takeWalkSnapshot(ctx, "", false)
+	if err != nil {
+		return nil, err
 	}
-
-	counts := map[string]int64{"files": 0, "dirs": 0}
-	snapshot := s.takeWalkSnapshot()
-
-	for _, inode := range snapshot.inodes {
-		if !inodeVisibleState(inode.State) {
-			continue
+	counts := map[string]int64{"files": 0}
+	for _, result := range snapshot.entries {
+		if err := contextError(ctx); err != nil {
+			return nil, err
 		}
-		info := &CleanupInfo{Inode: inode, State: inode.State}
-		if filter(info) {
-			if inode.Kind == fileKindFile {
-				counts["files"]++
-			} else {
-				counts["dirs"]++
-			}
+		if selectCleanupObject(result, filter) != nil {
+			counts["files"]++
 		}
 	}
 	return counts, nil
