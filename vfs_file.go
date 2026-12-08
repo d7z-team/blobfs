@@ -47,7 +47,7 @@ func (f *blobVFSFile) close(syncDirty bool) error {
 	var err error
 	if f.state != nil {
 		f.state.mu.Lock()
-		if syncDirty && f.writable {
+		if syncDirty && f.writable && f.state.dirty {
 			err = f.state.syncLocked(f.ctx)
 		}
 		err = errors.Join(err, f.state.releaseLocked())

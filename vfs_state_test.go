@@ -601,6 +601,7 @@ func TestChaosVFSIdentityAndSharedReaders(t *testing.T) {
 		reader := openVFSFile(t, store, path, os.O_RDONLY)
 		started := make(chan struct{})
 		failures := make(chan error, 2)
+		var lastSyncErr error
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
@@ -611,7 +612,8 @@ func TestChaosVFSIdentityAndSharedReaders(t *testing.T) {
 					close(started)
 				}
 				if err == nil {
-					err = writer.Sync()
+					lastSyncErr = writer.Sync()
+					err = lastSyncErr
 				}
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
 					failures <- err
@@ -664,11 +666,12 @@ func TestChaosVFSIdentityAndSharedReaders(t *testing.T) {
 			t.Fatal(err)
 		}
 		closeErr := writer.Close()
-		if kind == 0 && closeErr != nil {
-			t.Fatal(closeErr)
-		}
-		if kind != 0 && !errors.Is(closeErr, fs.ErrNotExist) {
-			t.Fatalf("unlinked close: %v", closeErr)
+		if errors.Is(lastSyncErr, fs.ErrNotExist) {
+			if !errors.Is(closeErr, fs.ErrNotExist) {
+				t.Fatalf("dirty unlinked close: %v", closeErr)
+			}
+		} else if closeErr != nil {
+			t.Fatalf("clean or reachable close: %v", closeErr)
 		}
 		if err := reader.Close(); err != nil {
 			t.Fatal(err)
