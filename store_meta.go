@@ -11,7 +11,8 @@ import (
 )
 
 type metadataCommitError struct {
-	err error
+	err     error
+	applied bool
 }
 
 func (e metadataCommitError) Error() string {
@@ -23,10 +24,10 @@ func (e metadataCommitError) Unwrap() error {
 }
 
 func (s *Store) commitMetaLocked(ops []metaOp) (err error) {
-	attempted := false
+	attempted, applied := false, false
 	defer func() {
 		if err != nil && attempted {
-			err = metadataCommitError{err: err}
+			err = metadataCommitError{err: err, applied: applied}
 		}
 	}()
 	if s.metaWriteErr != nil {
@@ -52,6 +53,7 @@ func (s *Store) commitMetaLocked(ops []metaOp) (err error) {
 	if tx.TxID > s.meta.TxID {
 		s.meta.TxID = tx.TxID
 	}
+	applied = true
 	s.commitsSinceCheckpoint++
 	if err := saveSuperBlock(s.fs, s.metaDir, s.meta.TxID, s.metaLogName); err != nil {
 		s.lastCheckpointErr = err

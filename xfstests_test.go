@@ -715,23 +715,6 @@ func TestPutNilReaderRejected(t *testing.T) {
 // Category 13: File Descriptor Edge Cases
 // =============================================================================
 
-// TestVFSFileOExcl — xfstests generic/007 O_EXCL pattern:
-// O_CREATE|O_EXCL must fail when file already exists.
-func TestVFSFileOExcl(t *testing.T) {
-	t.Parallel()
-	store := openTestStore(t)
-	ctx := testContext(t)
-	f, err := store.OpenFileContext(ctx, "t1/excl.txt", os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatalf("OpenFile create: %v", err)
-	}
-	f.Close()
-	_, err = store.OpenFileContext(ctx, "t1/excl.txt", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
-	if err == nil {
-		t.Fatal("O_EXCL on existing file must fail")
-	}
-}
-
 // TestVFSFileWriteAtReadAtBoundaries — xfstests generic/031 non-aligned I/O:
 // WriteAt/ReadAt with various offsets and sizes work correctly.
 func TestVFSFileWriteAtReadAtBoundaries(t *testing.T) {

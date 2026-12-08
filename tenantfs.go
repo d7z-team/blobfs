@@ -17,7 +17,7 @@ type tenantFS struct {
 	tenantID string
 }
 
-// TenantFS returns an io/fs view rooted at tenantID.
+// TenantFS returns a read-only io/fs view rooted at tenantID, sharing live VFS content.
 func (s *Store) TenantFS(tenantID string) fs.FS {
 	return tenantFS{store: s, tenantID: tenantID}
 }

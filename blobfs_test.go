@@ -558,7 +558,7 @@ func TestRollbackCompactionResetsCompactingSegments(t *testing.T) {
 	}
 }
 
-func TestAferoWriteConflictAndDirectoryOperations(t *testing.T) {
+func TestAferoSharedWritesAndDirectoryOperations(t *testing.T) {
 	store := openTestStore(t)
 	if err := store.MkdirAll("tenant-a/work", 0o755); err != nil {
 		t.Fatalf("mkdirall: %v", err)
@@ -580,8 +580,11 @@ func TestAferoWriteConflictAndDirectoryOperations(t *testing.T) {
 	if _, err := second.Write([]byte("second")); err != nil {
 		t.Fatalf("write second: %v", err)
 	}
-	if err := second.Close(); !errors.Is(err, ErrConflict) {
-		t.Fatalf("second close = %v, want ErrConflict", err)
+	if err := second.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if got := readTestBytes(t, store, "tenant-a", "work/log.txt"); string(got) != "second" {
+		t.Fatalf("shared content = %q", got)
 	}
 	entries, err := afero.ReadDir(store, "tenant-a/work")
 	if err != nil {

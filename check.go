@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"sort"
-	"strings"
 )
 
 type chunkCheckSnapshot struct {
@@ -431,28 +429,4 @@ func (s *Store) checkChunkSnapshot(snap chunkCheckSnapshot) ([]byte, *CheckIssue
 		return nil, &CheckIssue{Kind: "chunk_hash_mismatch", Path: snap.Path, TenantID: snap.TenantID, ChunkID: snap.Chunk.ChunkID, SegmentID: snap.Segment.SegmentID, Reason: "chunk sha256 mismatch"}
 	}
 	return raw, nil
-}
-
-func (s *Store) pathForInodeLocked(id uint64) (string, error) {
-	var parts []string
-	seen := map[uint64]bool{}
-	for {
-		if seen[id] {
-			return "", fmt.Errorf("inode parent cycle at inode %d", id)
-		}
-		seen[id] = true
-		inode := s.meta.Inodes[id]
-		if inode == nil {
-			return "", fmt.Errorf("inode %d not found", id)
-		}
-		if inode.ParentInode == 0 {
-			break
-		}
-		parts = append(parts, inode.Name)
-		id = inode.ParentInode
-	}
-	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
-		parts[i], parts[j] = parts[j], parts[i]
-	}
-	return strings.Join(parts, "/"), nil
 }

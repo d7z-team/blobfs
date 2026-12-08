@@ -8,7 +8,11 @@
 // The package exposes two API styles. Object APIs such as Put, OpenObject, and
 // DeleteObject are explicit and context-aware. The Store also implements
 // afero.Fs for callers that prefer filesystem operations over tenant/path
-// object calls.
+// object calls. VFS handles share live content by inode with independent offsets.
+// Creation publishes the name immediately; writable handles commit on Sync or Close.
+// File Close always releases the handle, including on commit errors. Dirty-file
+// Rename commits the source before replacing the target. Object readers retain
+// immutable snapshots, and Put conflicts with pending VFS writes.
 //
 // Garbage collection runs automatically in the background when
 // BackgroundGCInterval is configured, or can be triggered manually via RunGC.

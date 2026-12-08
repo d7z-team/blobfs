@@ -22,7 +22,9 @@ BlobFS 是一个本地嵌入式对象存储库。核心目标是用简单的 Go 
 | 命名空间解析与对象元数据操作 | [store_obj.go](./store_obj.go) |
 | 内容准备/提交、分块与 segment 编码 | [store_io.go](./store_io.go)、[chunker.go](./chunker.go)、[segment.go](./segment.go) |
 | 快照读取、租约与回收 | [reader.go](./reader.go)、[lease.go](./lease.go)、[gc.go](./gc.go) |
-| VFS 与租户 io/fs 适配 | [vfs.go](./vfs.go)、[vfs_file.go](./vfs_file.go)、[tenantfs.go](./tenantfs.go) |
+| VFS 命名空间与元数据操作 | [vfs.go](./vfs.go) |
+| VFS 句柄、共享内容与会话生命周期 | [vfs_file.go](./vfs_file.go)、[vfs_state.go](./vfs_state.go) |
+| 租户 io/fs 适配 | [tenantfs.go](./tenantfs.go) |
 | 快照遍历与文件清理 | [walk.go](./walk.go)、[cleanup.go](./cleanup.go) |
 | 完整性校验、影响分析、诊断与恢复 | [check.go](./check.go)、[degradation.go](./degradation.go)、[recovery.go](./recovery.go) |
 | 冻结的 v1 记录与 v1 → v2 迁移 | [v1_store_meta.go](./v1_store_meta.go) |
@@ -169,7 +171,7 @@ checkpoint compaction 清理已完成生命周期的 deleted 记录，并裁剪 
 3. 已存在且可读的 chunk 会被 pin 后复用
 4. 新 chunk 写入 staging segment
 5. staging segment fsync 后 rename 到 data/segments
-6. metadata 短事务校验父目录、generation 和复用 chunk 可读性
+6. metadata 事务校验命名空间、写入条件和复用 chunk 可读性
 7. 提交 segment、chunk、manifest、inode、dir_entry
 8. 达到阈值后 checkpoint
 ```
@@ -180,7 +182,7 @@ checkpoint compaction 清理已完成生命周期的 deleted 记录，并裁剪 
 payload durable -> segment visible -> metadata durable -> inode visible
 ```
 
-写入的错误与提交结果按前述 WAL 语义处理；提交结果不确定时保留数据供恢复。
+Put 按路径创建或替换对象；RepairObject 可校验 BaseGeneration；VFS 内容提交按稳定 inode 校验目录可达性和 ContentGeneration。写入的错误与提交结果按前述 WAL 语义处理；提交结果不确定时保留数据供恢复。
 
 ## 读取流程
 
@@ -202,7 +204,7 @@ return bytes
 
 ## 目录与 VFS
 
-BlobFS 的目录是显式 inode 和 dentry，父目录由 `Mkdir` / `MkdirAll` 创建。写入 `a/b.txt` 前先创建 `a`。
+BlobFS 的目录是显式 inode 和 dentry，父目录由 `Mkdir` / `MkdirAll` 创建。新目录使用传入权限，零值使用 0755；MkdirAll 保留已有目录权限。写入 `a/b.txt` 前先创建 `a`。目录句柄持有打开时的属性和条目快照，根目录列表使用各租户根的实际权限和时间。
 
 `*Store` 实现 `afero.Fs`，路径格式为：
 
@@ -210,21 +212,21 @@ BlobFS 的目录是显式 inode 和 dentry，父目录由 `Mkdir` / `MkdirAll` �
 tenant_id/path/to/file
 ```
 
-`TenantFS(tenantID)` 返回以 tenant 为根的只读 `io/fs.FS`。
+`TenantFS(tenantID)` 返回以 tenant 为根、共享实时 VFS 内容的只读 `io/fs.FS`。
 
-VFS 写入使用 write session：
+普通文件句柄按 inode 共享内容，每个句柄独立保存访问模式、offset 和 context。新文件在 Create/O_CREATE 返回成功前提交有效的空版本，Open、Stat 和新打开的目录列表立即可见；O_CREATE|O_EXCL 原子检查并占有名字。
 
-```text
-OpenFile/OpenFileContext
-  -> data/staging/sessions/session-*.tmp
-  -> copy old content when needed
-  -> Write/WriteAt/Truncate update session
-  -> Sync or Close commits through Put path
-```
+首次可写打开将已提交内容复制到共享 staging session，O_TRUNC 直接清空共享内容。其他句柄复用该状态，后续读取及 Stat 立即看到 Write/Append/Truncate 的结果。Append 在文件锁内为 Write 选择 EOF，打开时 offset 为 0；Truncate 保持 offset。访问权限由 O_RDONLY/O_WRONLY/O_RDWR 决定。
 
-`MaxOpenWriteSessions` 限制同时打开的写 session。提交使用 base generation 检查；如果文件在句柄打开后被其他写入修改，返回 `ErrConflict`。`OpenFileContext` 的 context 会用于打开阶段和后续 `Sync` / `Close` 提交。
+`MaxOpenWriteSessions` 按共享可写会话计数，同一 inode 多个句柄占一个名额。共享内容和名额保留到最后一个引用关闭。`OpenFileContext` 的 context 用于打开阶段的内容复制及该句柄的后续提交。
 
-目录 rename 更新目录 inode 的父指针和 dentry，子树保持原 inode 结构。子路径通过 inode 父链解析。`RemoveAll` 立即删除父目录项并 tombstone 顶层 inode，子树内脱离目录树的 inode 和引用由后续 GC 释放。
+文件或父目录 Rename 保留 inode 身份，句柄按当前归属提交。脏文件 Rename 先提交内容，再原子替换目录项；同步失败保留目标。目录 Rename 只修改目录 inode 与目录项，子树结构保持不变。
+
+Remove/RemoveAll/DeleteTenant 解除名字或子树关联，物理内容由 GC 回收。已经打开的内容继续绑定原 inode；其写句柄 Sync/Close 返回不存在，不能重建旧路径或覆盖同名新 inode。Name() 保留打开时的名称。
+
+ObjectReader 保持已提交版本的不可变快照，StatObject 报告已提交元数据。Put/RepairObject 遇到 clean 的活跃 VFS 状态时同步更新其内容来源；遇到 dirty 状态时返回 ErrConflict，调用方可在 VFS Sync 成功后重试。Chmod、Options 等元数据修改由内容提交保留。
+
+Sync 保持句柄打开，提交前的可恢复错误可重试。WAL 已同步且内存已应用后，即使 SUPER/checkpoint 维护失败，也推进共享内容版本并返回维护错误。可写句柄 Close 尝试一次提交后始终终止该句柄，最后一个引用负责 staging 清理、pin 和名额释放，错误合并返回。应用使用文件 Sync/Close 持久化内容；Store.Close 强制关闭剩余句柄，未同步内容回到最近已提交版本。
 
 ## 删除、GC 与 Compaction
 
@@ -317,7 +319,7 @@ ClearRefCountWarnings
 | SegmentSize | 256 MiB | 正数；单条 chunk record 可超过目标 segment 大小 |
 | MaxFileSize | 1 TiB | 正数，限制逻辑文件大小 |
 | MaxTenantLength / MaxPathLength / MaxComponentLength | 128 / 4096 / 255 | 正数，单位为字节 |
-| MaxOpenWriteSessions | 1024 | 正数，限制打开的 VFS 写句柄 |
+| MaxOpenWriteSessions | 1024 | 正数，限制共享可写会话数量 |
 | AllowExecutableFiles | false | 普通文件的执行位按此开关保留或清除 |
 | Compression / Checksum | zstd / crc32c | 当前支持的编码组合 |
 | DedupScope | tenant | tenant 或 global |
@@ -339,12 +341,12 @@ ClearRefCountWarnings
 
 ## 性能边界与验证
 
-元数据常驻内存；checkpoint 在元数据写锁内执行，默认在 128 次提交或距上次 checkpoint 已过 30s 的提交中触发。每次 Put 独立封存 segment；VFS 非截断写入先复制原文件，提交仍重新处理整个文件。MaxFileSize 是逻辑上限，单次元数据事务仍受 64 MiB frame 上限约束。
+元数据常驻内存；checkpoint 在元数据写锁内执行，默认在 128 次提交或距上次 checkpoint 已过 30s 的提交中触发。每次 Put 独立封存 segment；VFS 同一打开 inode 的非截断写入共用一次原文件复制，提交仍重新处理整个文件。MaxFileSize 是逻辑上限，单次元数据事务仍受 64 MiB frame 上限约束。
 
-`benchmark_test.go` 覆盖小对象写入（内存/磁盘）、不同元数据规模 checkpoint 保存与加载、VFS 局部修改、租户快照和多 segment 租约打开。分片缓冲减少逐记录系统调用，租户快照的复制成本随该租户子树增长。运行：
+`benchmark_test.go` 覆盖小对象写入（内存/磁盘）、不同元数据规模 checkpoint 保存与加载、VFS 局部修改、租户快照、多 segment 租约打开、多句柄共享会话和目录快照。分片缓冲减少逐记录系统调用，租户快照的复制成本随该租户子树增长。运行：
 
 ```sh
-go test -run '^$' -bench 'Benchmark(SmallObjectPut|Checkpoint|VFSPartialUpdate|WalkTenantSnapshot|LeasedObjectOpen)' -benchmem ./...
+go test -run '^$' -bench 'Benchmark(SmallObjectPut|Checkpoint|VFSPartialUpdate|WalkTenantSnapshot|LeasedObjectOpen|VFSSharedOpen|VFSDirectorySnapshot)' -benchmem ./...
 make fmt lint test
 make race
 make cover
@@ -354,3 +356,5 @@ make vet
 模块最低版本为 Go 1.23.3。静态检查固定 golangci-lint v2.6.0，已验证 Go 1.25.3；可通过 `GOTOOLCHAIN=go1.25.3` 选择兼容工具链。
 
 恢复回归见 `checkpoint_test.go` / `transaction_recovery_test.go`，有限的故障交错与租约/清理/GC 混沌场景见 `recovery_chaos_test.go`。afero 后端故障注入验证恢复行为和 Sync 顺序，磁盘往返由现有生命周期、VFS 与可靠性测试覆盖。
+
+VFS 的共享可见性、身份与故障恢复回归见 `vfs_state_test.go`；其中固定种子的有限并发交错覆盖写入、Rename、删除、GC 和关闭。

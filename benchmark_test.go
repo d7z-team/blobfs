@@ -185,3 +185,85 @@ func BenchmarkLeasedObjectOpen(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkVFSSharedOpen(b *testing.B) {
+	for _, handles := range []int{1, 16} {
+		b.Run(strconv.Itoa(handles), func(b *testing.B) {
+			store, err := OpenFS(afero.NewMemMapFs(), "/blobfs", DefaultConfig())
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = store.Close() })
+			data := bytes.Repeat([]byte("shared-content-"), 1<<17)
+			if _, err := store.Put(context.Background(), "tenant", "file", bytes.NewReader(data), nil); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				files := make([]afero.File, handles)
+				for j := range files {
+					files[j], err = store.OpenFile("tenant/file", os.O_RDWR, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				for _, file := range files {
+					if err := file.Close(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkVFSDirectorySnapshot(b *testing.B) {
+	for _, size := range []int{1000, 10000} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			store, err := OpenFS(afero.NewMemMapFs(), "/blobfs", DefaultConfig())
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = store.Close() })
+			if err := store.MkdirAll("tenant/dir", 0o755); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := store.Put(context.Background(), "tenant", "dir/0", strings.NewReader(""), nil); err != nil {
+				b.Fatal(err)
+			}
+			store.metaMu.Lock()
+			original, err := store.resolvePathLocked("tenant", "dir/0")
+			if err != nil {
+				store.metaMu.Unlock()
+				b.Fatal(err)
+			}
+			for i := 1; i < size; i++ {
+				inode := cloneInode(original)
+				inode.InodeID, inode.Name = store.nextInodeIDLocked(), strconv.Itoa(i)
+				store.meta.Inodes[inode.InodeID] = inode
+				store.meta.DirEntries[inode.ParentInode][inode.Name] = inode.InodeID
+			}
+			manifest := store.meta.Manifests[original.ManifestID]
+			manifest.RefCount = size
+			for _, ref := range manifest.Chunks {
+				store.meta.Chunks[ref.ChunkID].RefCount = size
+			}
+			store.metaMu.Unlock()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				dir, err := store.Open("tenant/dir")
+				if err != nil {
+					b.Fatal(err)
+				}
+				entries, readErr := dir.Readdir(-1)
+				closeErr := dir.Close()
+				if readErr != nil || closeErr != nil || len(entries) != size {
+					b.Fatalf("snapshot: %d entries, %v, %v", len(entries), readErr, closeErr)
+				}
+			}
+		})
+	}
+}

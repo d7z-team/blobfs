@@ -33,11 +33,13 @@ const (
 
 // Config controls chunking, segment layout, VFS write sessions, and GC behavior.
 type Config struct {
-	SegmentSize          int64
-	MaxFileSize          int64
-	MaxTenantLength      int
-	MaxPathLength        int
-	MaxComponentLength   int
+	SegmentSize        int64
+	MaxFileSize        int64
+	MaxTenantLength    int
+	MaxPathLength      int
+	MaxComponentLength int
+	// MaxOpenWriteSessions bounds shared writable inode sessions, including those
+	// retained by readers after their last writable handle closes.
 	MaxOpenWriteSessions int
 	AllowExecutableFiles bool
 	Compression          CompressionType

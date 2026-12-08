@@ -45,13 +45,13 @@ type preparedObject struct {
 }
 
 type putCommitOptions struct {
-	baseGeneration  uint64
-	checkGeneration bool
-	allowDegraded   bool
-	requireDegraded bool
-	mode            os.FileMode
-	modTime         int64
-	options         map[string]string
+	inodeID                   uint64
+	expectedContentGeneration uint64
+	expectedGeneration        uint64
+	requireDegraded           bool
+	mode                      os.FileMode
+	modTime                   int64
+	options                   map[string]string
 }
 
 // Put stores or replaces a file and records optional string metadata.
@@ -62,11 +62,9 @@ func (s *Store) Put(ctx context.Context, tenantID, path string, input io.Reader,
 // RepairObject replaces a degraded file using caller-supplied content.
 func (s *Store) RepairObject(ctx context.Context, tenantID, path string, input io.Reader, opts RepairObjectOptions) (*PutResult, error) {
 	return s.putObject(ctx, tenantID, path, input, putCommitOptions{
-		baseGeneration:  opts.BaseGeneration,
-		checkGeneration: opts.BaseGeneration != 0,
-		allowDegraded:   true,
-		requireDegraded: true,
-		options:         copyOptions(opts.Options),
+		expectedGeneration: opts.BaseGeneration,
+		requireDegraded:    true,
+		options:            copyOptions(opts.Options),
 	})
 }
 
@@ -95,18 +93,27 @@ func (s *Store) putObject(ctx context.Context, tenantID, path string, input io.R
 	if err != nil {
 		return nil, err
 	}
-	defer s.releasePreparedPins(prepared)
-	result, err := s.commitPreparedObject(ctx, prepared, opts)
+	inode, err := s.finishPreparedObject(ctx, prepared, opts)
 	if err != nil {
-		var commitErr metadataCommitError
-		if !errors.As(err, &commitErr) {
-			if cleanupErr := s.removePreparedSegments(prepared); cleanupErr != nil {
-				return nil, errors.Join(err, cleanupErr)
-			}
-		}
 		return nil, err
 	}
-	return result, nil
+	return &PutResult{
+		FileID: inodeFileID(inode.InodeID), TenantID: tenantID, Path: path,
+		Size: inode.Size, FileHash: inode.FileHash, ManifestID: inode.ManifestID,
+		ChunkCount: len(prepared.refs), ChunkingType: prepared.chunkingType, Generation: inode.Generation,
+	}, nil
+}
+
+// finishPreparedObject owns prepared pins and removes outputs only before any
+// possible WAL reference. All object and VFS submissions use this boundary.
+func (s *Store) finishPreparedObject(ctx context.Context, prepared *preparedObject, opts putCommitOptions) (*inodeRecord, error) {
+	defer s.releasePreparedPins(prepared)
+	inode, err := s.commitPreparedObject(ctx, prepared, opts)
+	var commitErr metadataCommitError
+	if err != nil && inode == nil && !errors.As(err, &commitErr) {
+		err = errors.Join(err, s.removePreparedSegments(prepared))
+	}
+	return inode, err
 }
 
 func (s *Store) prepareObject(ctx context.Context, tenantID, path string, input io.Reader) (*preparedObject, error) {
@@ -188,28 +195,62 @@ func (s *Store) prepareObject(ctx context.Context, tenantID, path string, input 
 	return prepared, nil
 }
 
-func (s *Store) commitPreparedObject(ctx context.Context, prepared *preparedObject, opts putCommitOptions) (*PutResult, error) {
+func (s *Store) commitPreparedObject(ctx context.Context, prepared *preparedObject, opts putCommitOptions) (*inodeRecord, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	if opts.modTime == 0 {
-		opts.modTime = nowUnix()
+	if opts.inodeID != 0 {
+		// The VFS caller already holds its file content lock.
+		s.metaMu.Lock()
+		defer s.metaMu.Unlock()
+		return s.commitPreparedObjectLocked(ctx, prepared, opts)
 	}
-	if opts.options == nil {
-		opts.options = map[string]string{}
-	}
-	if err := s.ensureTenantRoot(prepared.tenantID); err != nil {
+	if err := s.ensureTenantRoot(prepared.tenantID, 0o755); err != nil {
 		return nil, err
 	}
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	parentID, name, err := s.resolveParentLocked(prepared.tenantID, prepared.path)
+	_, state, err := s.lockVFSPath(ctx, prepared.tenantID, prepared.path)
 	if err != nil {
-		return nil, pathError("put", prepared.path, err)
+		return nil, err
+	}
+	defer s.unlockVFSPath(state)
+	if state != nil && state.dirty {
+		return nil, pathError("put", prepared.path, ErrConflict)
+	}
+	inode, err := s.commitPreparedObjectLocked(ctx, prepared, opts)
+	if inode != nil && state != nil {
+		err = errors.Join(err, state.refreshSnapshotLocked(inode))
+	}
+	return inode, err
+}
+
+// commitPreparedObjectLocked shares the actual CAS/refcount/WAL transaction.
+// A non-nil inode means the transaction was applied, including maintenance errors.
+func (s *Store) commitPreparedObjectLocked(ctx context.Context, prepared *preparedObject, opts putCommitOptions) (*inodeRecord, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
+	if opts.modTime == 0 && opts.inodeID == 0 {
+		opts.modTime = nowUnix()
 	}
 	var existing *inodeRecord
-	if childID := s.meta.DirEntries[parentID][name]; childID != 0 {
-		existing = s.visibleInodeLocked(childID)
+	var parentID uint64
+	var name string
+	if opts.inodeID != 0 {
+		inode, path, err := s.resolveOpenInodeLocked(opts.inodeID)
+		if err != nil {
+			return nil, err
+		}
+		if inode.TenantID != prepared.tenantID || inode.ContentGeneration != opts.expectedContentGeneration {
+			return nil, pathError("sync", path, ErrConflict)
+		}
+		existing, parentID, name = inode, inode.ParentInode, inode.Name
+	} else {
+		var err error
+		parentID, name, err = s.resolveParentLocked(prepared.tenantID, prepared.path)
+		if err != nil {
+			return nil, pathError("put", prepared.path, err)
+		}
+		existing = s.visibleInodeLocked(s.meta.DirEntries[parentID][name])
 	}
 	if existing != nil && existing.Kind != fileKindFile {
 		return nil, pathError("put", prepared.path, ErrIsDir)
@@ -221,23 +262,18 @@ func (s *Store) commitPreparedObject(ctx context.Context, prepared *preparedObje
 		if existing.State != fileStateDegraded {
 			return nil, ErrConflict
 		}
-	}
-	if existing != nil && existing.State == fileStateDegraded && !opts.allowDegraded {
+	} else if existing != nil && existing.State == fileStateDegraded {
 		return nil, ErrObjectDegraded
 	}
-	if opts.checkGeneration {
-		if opts.baseGeneration == 0 && existing != nil {
-			return nil, pathError("put", prepared.path, ErrConflict)
+	if opts.expectedGeneration != 0 {
+		if existing == nil {
+			return nil, notExist("repair", prepared.path)
 		}
-		if opts.baseGeneration != 0 {
-			if existing == nil {
-				return nil, notExist("put", prepared.path)
-			}
-			if existing.Generation != opts.baseGeneration {
-				return nil, pathError("put", prepared.path, ErrConflict)
-			}
+		if existing.Generation != opts.expectedGeneration {
+			return nil, pathError("repair", prepared.path, ErrConflict)
 		}
 	}
+
 	now := nowUnix()
 	for chunkID := range prepared.reusedChunks {
 		chunk := prepared.chunks[chunkID]
@@ -319,8 +355,10 @@ func (s *Store) commitPreparedObject(ctx context.Context, prepared *preparedObje
 	inode.State = fileStateActive
 	inode.DegradedAt = 0
 	inode.DegradedReason = ""
-	inode.Options = copyOptions(opts.options)
-	inode.Mode = uint32(s.regularFileMode(opts.mode))
+	if opts.inodeID == 0 {
+		inode.Options = copyOptions(opts.options)
+		inode.Mode = uint32(s.regularFileMode(opts.mode))
+	}
 	inode.ModTime = opts.modTime
 	inode.MTime = opts.modTime
 	inode.CTime = now
@@ -328,20 +366,14 @@ func (s *Store) commitPreparedObject(ctx context.Context, prepared *preparedObje
 	inode.Generation++
 	inode.ContentGeneration++
 	ops = append(ops, metaOp{Type: "put_inode", Inode: inode})
-	if err := s.commitMetaLocked(ops); err != nil {
-		return nil, err
+	err := s.commitMetaLocked(ops)
+	if err != nil {
+		var commitErr metadataCommitError
+		if !errors.As(err, &commitErr) || !commitErr.applied {
+			return nil, err
+		}
 	}
-	return &PutResult{
-		FileID:       inodeFileID(inode.InodeID),
-		TenantID:     prepared.tenantID,
-		Path:         prepared.path,
-		Size:         prepared.size,
-		FileHash:     prepared.fileHash,
-		ManifestID:   manifest.ManifestID,
-		ChunkCount:   manifest.ChunkCount,
-		ChunkingType: manifest.ChunkingType,
-		Generation:   inode.Generation,
-	}, nil
+	return inode, err
 }
 
 // OpenObject opens an immutable reader for the active object at tenantID/path.

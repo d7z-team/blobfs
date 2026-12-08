@@ -47,13 +47,27 @@ func (s *Store) openReader(tenantID, path string, rangeOffset, rangeLength int64
 		return nil, pathError("open", path, err)
 	}
 	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
 	inode, err := s.resolvePathLocked(tenantID, path)
+	var reader *ObjectReader
+	if err == nil {
+		reader, err = s.snapshotReaderLocked(inode, path, rangeOffset, rangeLength)
+	}
+	s.metaMu.RUnlock()
 	if err != nil {
 		return nil, pathError("open", path, err)
 	}
+	if err := s.registerHandle(reader); err != nil {
+		_ = reader.Close()
+		return nil, err
+	}
+	return reader, nil
+}
+
+// snapshotReaderLocked pins content for an owner that controls its lifetime.
+// The caller holds metaMu; only public readers are registered as store handles.
+func (s *Store) snapshotReaderLocked(inode *inodeRecord, path string, rangeOffset, rangeLength int64) (*ObjectReader, error) {
 	if inode.Kind != fileKindFile {
-		return nil, pathError("open", path, ErrIsDir)
+		return nil, ErrIsDir
 	}
 	if inode.State == fileStateDegraded {
 		return nil, ErrObjectDegraded
@@ -105,7 +119,7 @@ func (s *Store) openReader(tenantID, path string, rangeOffset, rangeLength int64
 			limitEnd = rangeOffset + rangeLength
 		}
 	}
-	reader := &ObjectReader{
+	return &ObjectReader{
 		store:          s,
 		size:           inode.Size,
 		offset:         rangeOffset,
@@ -115,12 +129,7 @@ func (s *Store) openReader(tenantID, path string, rangeOffset, rangeLength int64
 		fileHash:       inode.FileHash,
 		info:           objectInfoFromInode(inode, path),
 		pinnedSegments: pinned,
-	}
-	if err := s.registerHandle(reader); err != nil {
-		_ = reader.Close()
-		return nil, err
-	}
-	return reader, nil
+	}, nil
 }
 
 // Read copies object bytes into p from the current reader offset.

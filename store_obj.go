@@ -232,12 +232,16 @@ func (s *Store) resolveParentLocked(tenantID, path string) (uint64, string, erro
 	return inode.InodeID, name, nil
 }
 
-func (s *Store) ensureTenantRoot(tenantID string) error {
+func (s *Store) ensureTenantRoot(tenantID string, perm os.FileMode) error {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	if s.meta.Tenants[tenantID] != 0 {
 		return nil
 	}
+	return s.createTenantRootLocked(tenantID, perm)
+}
+
+func (s *Store) createTenantRootLocked(tenantID string, perm os.FileMode) error {
 	now := nowUnix()
 	root := &inodeRecord{
 		InodeID:             s.nextInodeIDLocked(),
@@ -245,7 +249,7 @@ func (s *Store) ensureTenantRoot(tenantID string) error {
 		Kind:                fileKindDir,
 		Name:                "",
 		State:               fileStateActive,
-		Mode:                uint32(os.ModeDir | 0o755),
+		Mode:                uint32(os.ModeDir | directoryMode(perm)),
 		Generation:          1,
 		MetadataGeneration:  1,
 		NamespaceGeneration: 1,
@@ -282,4 +286,46 @@ func objectInfoFromInode(inode *inodeRecord, path string) ObjectInfo {
 
 func inodeFileID(id uint64) string {
 	return fmt.Sprintf("inode-%016d", id)
+}
+
+func (s *Store) pathForInodeLocked(id uint64) (string, error) {
+	var parts []string
+	seen := map[uint64]bool{}
+	for {
+		if seen[id] {
+			return "", fmt.Errorf("inode parent cycle at inode %d", id)
+		}
+		seen[id] = true
+		inode := s.meta.Inodes[id]
+		if inode == nil {
+			return "", fmt.Errorf("inode %d not found", id)
+		}
+		if inode.ParentInode == 0 {
+			break
+		}
+		parts = append(parts, inode.Name)
+		id = inode.ParentInode
+	}
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+	return strings.Join(parts, "/"), nil
+}
+
+// resolveOpenInodeLocked rejects an unlinked inode even while its old record or
+// parent chain is retained for GC. Caller holds metaMu.
+func (s *Store) resolveOpenInodeLocked(id uint64) (*inodeRecord, string, error) {
+	inode := s.visibleInodeLocked(id)
+	if inode == nil {
+		return nil, "", fs.ErrNotExist
+	}
+	path, err := s.pathForInodeLocked(id)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	current, err := s.resolvePathLocked(inode.TenantID, path)
+	if err != nil || current.InodeID != id {
+		return nil, "", fs.ErrNotExist
+	}
+	return current, path, nil
 }

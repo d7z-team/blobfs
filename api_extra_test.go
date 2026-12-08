@@ -290,9 +290,8 @@ func TestVFSReadOnlyFileStreamsFromObjectReader(t *testing.T) {
 		t.Fatalf("open read-only vfs: %v", err)
 	}
 	vfsFile := file.(*blobVFSFile)
-	if vfsFile.reader == nil || vfsFile.session != nil || vfsFile.fileSizeLocked() != int64(len(data)) {
-		_ = file.Close()
-		t.Fatalf("read-only vfs file is not backed by object reader: %+v", vfsFile)
+	if openWriteSessionCount(store) != 0 {
+		t.Fatal("read-only streaming allocated a write session")
 	}
 	if _, err := vfsFile.Seek(10, io.SeekStart); err != nil {
 		_ = file.Close()
@@ -321,39 +320,6 @@ func TestVFSReadOnlyFileStreamsFromObjectReader(t *testing.T) {
 	}
 }
 
-func TestBlobVFSFileCloseKeepsSessionAfterCommitError(t *testing.T) {
-	syncErr := errors.New("injected sync failure")
-	file := &blobVFSFile{
-		store:    &Store{},
-		session:  &faultCloseFile{seekErr: syncErr},
-		writable: true,
-		dirty:    true,
-	}
-	err := file.Close()
-	if !errors.Is(err, syncErr) {
-		t.Fatalf("close error = %v, want sync error", err)
-	}
-	if file.closed || file.session == nil {
-		t.Fatalf("file should stay open for retry: closed=%v session=%v", file.closed, file.session)
-	}
-}
-
-func TestBlobVFSFileCloseReportsCleanSessionCloseError(t *testing.T) {
-	closeErr := errors.New("injected close failure")
-	file := &blobVFSFile{
-		store:    &Store{},
-		session:  &faultCloseFile{closeErr: closeErr},
-		writable: true,
-	}
-	err := file.Close()
-	if !errors.Is(err, closeErr) {
-		t.Fatalf("close error = %v, want session close error", err)
-	}
-	if !file.closed || file.session != nil {
-		t.Fatalf("file was not closed cleanly: closed=%v session=%v", file.closed, file.session)
-	}
-}
-
 func TestVFSWALFailureRequiresReopen(t *testing.T) {
 	fsys := &faultFS{Fs: afero.NewMemMapFs()}
 	store, err := OpenFS(fsys, "/blobfs", testConfig())
@@ -375,12 +341,14 @@ func TestVFSWALFailureRequiresReopen(t *testing.T) {
 	if err := file.Close(); !errors.Is(err, errInjectedFSFault) {
 		t.Fatalf("first close = %v, want injected fault", err)
 	}
-	vfsFile := file.(*blobVFSFile)
-	if vfsFile.closed || vfsFile.session == nil {
-		t.Fatalf("failed close should keep session for retry: closed=%v session=%v", vfsFile.closed, vfsFile.session)
+	if _, err := file.Seek(0, io.SeekStart); !errors.Is(err, afero.ErrFileClosed) {
+		t.Fatalf("failed close did not terminate handle: %v", err)
 	}
-	if err := file.Close(); !errors.Is(err, errInjectedFSFault) {
-		t.Fatalf("retry should require reopen: %v", err)
+	if openWriteSessionCount(store) != 0 {
+		t.Fatal("failed close leaked its session")
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("repeated close: %v", err)
 	}
 	if err := store.Close(); !errors.Is(err, errInjectedFSFault) {
 		t.Fatalf("close failed WAL: %v", err)
@@ -393,8 +361,9 @@ func TestVFSWALFailureRequiresReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	if _, err := reopened.StatObject(testContext(t), "tenant-a", "retry/blob"); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("failed write became visible: %v", err)
+	info, err := reopened.StatObject(testContext(t), "tenant-a", "retry/blob")
+	if err != nil || info.Size != 0 {
+		t.Fatalf("created empty file recovery: %+v, %v", info, err)
 	}
 }
 
@@ -436,20 +405,6 @@ func TestVFSTenantRootExistsAndKeepsMetadata(t *testing.T) {
 	if root == nil || root.ATime != atime.UnixNano() {
 		t.Fatalf("tenant root atime not stored: %+v", root)
 	}
-}
-
-type faultCloseFile struct {
-	afero.File
-	seekErr  error
-	closeErr error
-}
-
-func (f *faultCloseFile) Seek(int64, int) (int64, error) {
-	return 0, f.seekErr
-}
-
-func (f *faultCloseFile) Close() error {
-	return f.closeErr
 }
 
 func TestPublicAPIOpenFSReopenSmoke(t *testing.T) {

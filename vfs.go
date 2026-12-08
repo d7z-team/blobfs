@@ -3,12 +3,10 @@ package blobfs
 import (
 	"context"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -40,125 +38,93 @@ func (s *Store) OpenFileContext(ctx context.Context, name string, flag int, perm
 		return nil, err
 	}
 	defer s.endOp()
+	access := flag & (os.O_WRONLY | os.O_RDWR)
+	if access == os.O_WRONLY|os.O_RDWR {
+		return nil, pathError("open", name, fs.ErrInvalid)
+	}
+	writable, readable := access != os.O_RDONLY, access != os.O_WRONLY
+	if flag&os.O_TRUNC != 0 && !writable {
+		return nil, pathError("open", name, fs.ErrPermission)
+	}
 	tenantID, path, root, err := s.splitVFSPath(name)
 	if err != nil {
 		return nil, pathError("open", name, err)
 	}
-	writable := flag&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_TRUNC) != 0
-	if root {
-		if writable {
+	if root || path == "" {
+		if writable || flag&os.O_CREATE != 0 {
 			return nil, pathError("open", name, fs.ErrInvalid)
 		}
 		return s.openDirFile(name, tenantID, path, root)
 	}
-	if path == "" {
-		if writable {
-			return nil, pathError("open", name, fs.ErrInvalid)
-		}
-		s.metaMu.RLock()
-		_, err := s.resolvePathLocked(tenantID, "")
-		s.metaMu.RUnlock()
+	var state *vfsFileState
+	for {
+		inode, current, err := s.lockVFSPath(ctx, tenantID, path)
 		if err != nil {
 			return nil, pathError("open", name, err)
 		}
-		return s.openDirFile(name, tenantID, path, false)
-	}
-	info, err := s.vfsNodeInfo(tenantID, path)
-	if err != nil {
-		if flag&os.O_CREATE == 0 {
-			return nil, pathError("open", name, err)
+		if inode == nil {
+			s.unlockVFSPath(current)
+			if flag&os.O_CREATE == 0 {
+				return nil, notExist("open", name)
+			}
+			state, err = s.createVFSFile(ctx, tenantID, path, perm, writable)
+			if errors.Is(err, fs.ErrExist) && flag&os.O_EXCL == 0 {
+				continue
+			}
+			if err != nil {
+				return nil, pathError("open", name, err)
+			}
+			break
 		}
-		if err := s.ensureTenantRoot(tenantID); err != nil {
-			return nil, err
+		if flag&os.O_CREATE != 0 && flag&os.O_EXCL != 0 {
+			s.unlockVFSPath(current)
+			return nil, exists("open", name)
 		}
-		s.metaMu.RLock()
-		_, _, parentErr := s.resolveParentLocked(tenantID, path)
-		s.metaMu.RUnlock()
-		if parentErr != nil {
-			return nil, pathError("open", name, parentErr)
-		}
-	} else {
-		if info.isDir {
+		if inode.Kind == fileKindDir {
+			s.unlockVFSPath(current)
 			if writable {
 				return nil, pathError("open", name, ErrIsDir)
 			}
 			return s.openDirFile(name, tenantID, path, false)
 		}
-		if flag&os.O_CREATE != 0 && flag&os.O_EXCL != 0 {
-			return nil, exists("open", name)
-		}
-	}
-	if !writable {
-		reader, err := s.OpenObject(ctx, tenantID, path)
-		if err != nil {
+		if inode.State == fileStateDegraded || (writable && s.metaWriteErr != nil) {
+			err := s.metaWriteErr
+			if inode.State == fileStateDegraded {
+				err = ErrObjectDegraded
+			}
+			s.unlockVFSPath(current)
 			return nil, err
 		}
-		file := &blobVFSFile{store: s, name: name, reader: reader, size: info.size, mode: info.mode, modTime: info.modTime}
-		if err := s.registerHandle(file); err != nil {
-			_ = file.close(false)
-			return nil, err
-		}
-		return file, nil
-	}
-	session, sessionName, err := s.createWriteSession()
-	if err != nil {
-		return nil, err
-	}
-	cleanupSession := func() {
-		_ = session.Close()
-		_ = s.fs.Remove(sessionName)
-		s.writeSessionMu.Lock()
-		s.openWriteSessions--
-		s.writeSessionMu.Unlock()
-	}
-	baseGeneration := uint64(0)
-	options := map[string]string{}
-	mode := s.regularFileMode(perm)
-	modTime := time.Now()
-	size := int64(0)
-	if info.exists {
-		baseGeneration = info.generation
-		options = copyOptions(info.options)
-		mode = s.regularFileMode(info.mode)
-		modTime = info.modTime
-		if flag&os.O_TRUNC == 0 {
-			reader, err := s.OpenObject(ctx, tenantID, path)
-			if err != nil {
-				cleanupSession()
+		state = current
+		if state == nil {
+			state = &vfsFileState{store: s, inodeID: inode.InodeID, tenantID: tenantID}
+			if err := state.refreshSnapshotLocked(inode); err != nil {
+				s.metaMu.Unlock()
 				return nil, err
 			}
-			size, err = io.Copy(session, reader)
-			_ = reader.Close()
-			if err != nil {
-				cleanupSession()
-				return nil, err
-			}
+			state.mu.Lock()
+			s.vfsFiles[inode.InodeID] = state
 		}
+		state.refs++
+		s.metaMu.Unlock()
+		break
 	}
-	offset := int64(0)
-	if flag&os.O_APPEND != 0 {
-		offset = size
+	// state.mu remains held from lookup through initialization and registration.
+	if writable {
+		err = state.ensureSessionLocked(ctx, flag&os.O_TRUNC != 0)
 	}
 	file := &blobVFSFile{
-		store:          s,
-		ctx:            ctx,
-		name:           name,
-		tenantID:       tenantID,
-		path:           path,
-		session:        session,
-		sessionName:    sessionName,
-		size:           size,
-		offset:         offset,
-		mode:           mode.Perm(),
-		modTime:        modTime,
-		writable:       true,
-		append:         flag&os.O_APPEND != 0,
-		dirty:          !info.exists || flag&(os.O_CREATE|os.O_TRUNC) != 0,
-		options:        options,
-		baseGeneration: baseGeneration,
+		store: s, ctx: ctx, name: name, state: state,
+		readable: readable, writable: writable, append: flag&os.O_APPEND != 0,
 	}
-	if err := s.registerHandle(file); err != nil {
-		_ = file.close(false)
+	if err == nil {
+		err = s.registerHandle(file)
+	}
+	if err != nil {
+		err = errors.Join(err, state.releaseLocked())
+	}
+	state.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	return file, nil
@@ -179,15 +145,14 @@ func (s *Store) Mkdir(name string, perm os.FileMode) error {
 		return exists("mkdir", name)
 	}
 	if path == "" {
-		s.metaMu.RLock()
-		tenantExists := s.meta.Tenants[tenantID] != 0 && s.visibleInodeLocked(s.meta.Tenants[tenantID]) != nil
-		s.metaMu.RUnlock()
-		if tenantExists {
+		s.metaMu.Lock()
+		defer s.metaMu.Unlock()
+		if s.visibleInodeLocked(s.meta.Tenants[tenantID]) != nil {
 			return exists("mkdir", name)
 		}
-		return s.ensureTenantRoot(tenantID)
+		return s.createTenantRootLocked(tenantID, perm)
 	}
-	if err := s.ensureTenantRoot(tenantID); err != nil {
+	if err := s.ensureTenantRoot(tenantID, 0o755); err != nil {
 		return err
 	}
 	s.metaMu.Lock()
@@ -236,7 +201,7 @@ func (s *Store) MkdirAll(name string, perm os.FileMode) error {
 	if root {
 		return nil
 	}
-	if err := s.ensureTenantRoot(tenantID); err != nil {
+	if err := s.ensureTenantRoot(tenantID, perm); err != nil {
 		return err
 	}
 	if path == "" {
@@ -397,11 +362,29 @@ func (s *Store) Rename(oldname, newname string) error {
 	if oldTenant != newTenant {
 		return pathError("rename", newname, fs.ErrInvalid)
 	}
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	source, err := s.resolvePathLocked(oldTenant, oldPath)
+	source, state, err := s.lockVFSPath(s.ctx, oldTenant, oldPath)
 	if err != nil {
-		return pathError("rename", oldname, err)
+		return err
+	}
+	defer s.unlockVFSPath(state)
+	if source == nil {
+		return notExist("rename", oldname)
+	}
+	if oldPath == newPath {
+		return nil
+	}
+	if state != nil && state.dirty {
+		s.metaMu.Unlock()
+		err := state.syncLocked(s.ctx)
+		s.metaMu.Lock()
+		if err != nil {
+			return err
+		}
+		current, err := s.resolvePathLocked(oldTenant, oldPath)
+		if err != nil || current.InodeID != state.inodeID {
+			return notExist("rename", oldname)
+		}
+		source = current
 	}
 	oldParentID, oldBase, err := s.resolveParentLocked(oldTenant, oldPath)
 	if err != nil {
@@ -449,8 +432,6 @@ func (s *Store) Rename(oldname, newname string) error {
 	next.MetadataGeneration++
 	next.NamespaceGeneration++
 	next.CTime = now
-	next.MTime = now
-	next.ModTime = now
 	next.UpdatedAt = now
 	ops = append(ops, metaOp{Type: "put_inode", Inode: next}, metaOp{Type: "put_dirent", ParentID: newParentID, Name: newBase, ChildID: source.InodeID})
 	return s.commitMetaLocked(ops)
@@ -458,6 +439,10 @@ func (s *Store) Rename(oldname, newname string) error {
 
 // Stat returns metadata for a VFS path.
 func (s *Store) Stat(name string) (os.FileInfo, error) {
+	if err := s.beginOp(s.ctx); err != nil {
+		return nil, err
+	}
+	defer s.endOp()
 	tenantID, path, root, err := s.splitVFSPath(name)
 	if err != nil {
 		return nil, pathError("stat", name, err)
@@ -465,13 +450,18 @@ func (s *Store) Stat(name string) (os.FileInfo, error) {
 	if root {
 		return blobFileInfo{name: "/", mode: os.ModeDir | 0o755, modTime: time.Now(), isDir: true}, nil
 	}
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	inode, err := s.resolvePathLocked(tenantID, path)
+	inode, state, err := s.lockVFSPath(s.ctx, tenantID, path)
 	if err != nil {
 		return nil, pathError("stat", name, err)
 	}
+	defer s.unlockVFSPath(state)
+	if inode == nil {
+		return nil, notExist("stat", name)
+	}
 	info := fileInfoFromInode(inode)
+	if state != nil {
+		info.size, info.modTime = state.size, state.modTime
+	}
 	if path == "" {
 		info.name = tenantID
 	}
@@ -523,11 +513,13 @@ func (s *Store) updateVFSMetadata(op, name string, edit func(*inodeRecord)) erro
 	if root {
 		return nil
 	}
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	inode, err := s.resolvePathLocked(tenantID, path)
+	inode, state, err := s.lockVFSPath(s.ctx, tenantID, path)
 	if err != nil {
 		return pathError(op, name, err)
+	}
+	defer s.unlockVFSPath(state)
+	if inode == nil {
+		return notExist(op, name)
 	}
 	next := cloneInode(inode)
 	edit(next)
@@ -536,23 +528,72 @@ func (s *Store) updateVFSMetadata(op, name string, edit func(*inodeRecord)) erro
 	next.MetadataGeneration++
 	next.CTime = now
 	next.UpdatedAt = now
-	return s.commitMetaLocked([]metaOp{{Type: "put_inode", Inode: next}})
+	err = s.commitMetaLocked([]metaOp{{Type: "put_inode", Inode: next}})
+	var commitErr metadataCommitError
+	if state != nil && (err == nil || (errors.As(err, &commitErr) && commitErr.applied)) {
+		state.mode = fileInfoFromInode(next).mode
+		if op == "chtimes" {
+			state.modTime = fileInfoFromInode(next).modTime
+		}
+	}
+	return err
 }
 
+// openDirFile snapshots attributes and names together, then reads live file
+// sizes outside metaMu to preserve the content → metadata lock order.
 func (s *Store) openDirFile(name, tenantID, path string, root bool) (afero.File, error) {
-	entries := s.listDir(tenantID, path, root)
-	info := blobFileInfo{name: filepath.Base(name), mode: os.ModeDir | 0o755, modTime: time.Now(), isDir: true}
+	info := blobFileInfo{mode: os.ModeDir | 0o755, modTime: time.Now(), isDir: true}
+	var entries []os.FileInfo
+	type activeEntry struct {
+		index int
+		state *vfsFileState
+	}
+	var active []activeEntry
+	s.metaMu.RLock()
 	if root {
-		info.name = "/"
-	} else {
-		s.metaMu.RLock()
-		if inode, err := s.resolvePathLocked(tenantID, path); err == nil {
-			info = fileInfoFromInode(inode)
-			if path == "" {
-				info.name = tenantID
+		tenants := make([]string, 0, len(s.meta.Tenants))
+		for tenant := range s.meta.Tenants {
+			tenants = append(tenants, tenant)
+		}
+		sort.Strings(tenants)
+		for _, tenant := range tenants {
+			if inode := s.visibleInodeLocked(s.meta.Tenants[tenant]); inode != nil {
+				entry := fileInfoFromInode(inode)
+				entry.name = tenant
+				entries = append(entries, entry)
 			}
 		}
-		s.metaMu.RUnlock()
+	} else {
+		dir, err := s.resolvePathLocked(tenantID, path)
+		if err != nil {
+			s.metaMu.RUnlock()
+			return nil, pathError("open", name, err)
+		}
+		if dir.Kind != fileKindDir {
+			s.metaMu.RUnlock()
+			return nil, pathError("open", name, ErrNotDir)
+		}
+		info = fileInfoFromInode(dir)
+		for _, childName := range sortedNames(s.meta.DirEntries[dir.InodeID]) {
+			child := s.visibleInodeLocked(s.meta.DirEntries[dir.InodeID][childName])
+			if child == nil {
+				continue
+			}
+			entry := fileInfoFromInode(child)
+			entry.name = childName
+			entries = append(entries, entry)
+			if state := s.vfsFiles[child.InodeID]; state != nil {
+				active = append(active, activeEntry{len(entries) - 1, state})
+			}
+		}
+	}
+	s.metaMu.RUnlock()
+	for _, current := range active {
+		current.state.mu.Lock()
+		entry := entries[current.index].(blobFileInfo)
+		entry.size, entry.modTime = current.state.size, current.state.modTime
+		entries[current.index] = entry
+		current.state.mu.Unlock()
 	}
 	file := &blobVFSFile{store: s, name: name, mode: info.mode, modTime: info.modTime, isDir: true, entries: entries}
 	if err := s.registerHandle(file); err != nil {
@@ -560,36 +601,6 @@ func (s *Store) openDirFile(name, tenantID, path string, root bool) (afero.File,
 		return nil, err
 	}
 	return file, nil
-}
-
-func (s *Store) listDir(tenantID, path string, root bool) []os.FileInfo {
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	var entries []os.FileInfo
-	if root {
-		names := make([]string, 0, len(s.meta.Tenants))
-		for tenant := range s.meta.Tenants {
-			names = append(names, tenant)
-		}
-		sort.Strings(names)
-		for _, tenant := range names {
-			entries = append(entries, blobFileInfo{name: tenant, mode: os.ModeDir | 0o755, modTime: time.Now(), isDir: true})
-		}
-		return entries
-	}
-	dir, err := s.resolvePathLocked(tenantID, path)
-	if err != nil || dir.Kind != fileKindDir {
-		return nil
-	}
-	for _, name := range sortedNames(s.meta.DirEntries[dir.InodeID]) {
-		child := s.visibleInodeLocked(s.meta.DirEntries[dir.InodeID][name])
-		if child != nil {
-			info := fileInfoFromInode(child)
-			info.name = name
-			entries = append(entries, info)
-		}
-	}
-	return entries
 }
 
 func (s *Store) isDescendantLocked(nodeID, ancestorID uint64) bool {
@@ -609,39 +620,6 @@ func (s *Store) isDescendantLocked(nodeID, ancestorID uint64) bool {
 		nodeID = inode.ParentInode
 	}
 	return false
-}
-
-func (s *Store) createWriteSession() (afero.File, string, error) {
-	s.writeSessionMu.Lock()
-	if s.openWriteSessions >= s.cfg.MaxOpenWriteSessions {
-		s.writeSessionMu.Unlock()
-		return nil, "", ErrTooManyOpenWriteSessions
-	}
-	s.openWriteSessions++
-	s.writeSessionMu.Unlock()
-	created := false
-	defer func() {
-		if !created {
-			s.writeSessionMu.Lock()
-			s.openWriteSessions--
-			s.writeSessionMu.Unlock()
-		}
-	}()
-	for i := 0; i < 100; i++ {
-		name := filepath.Join(s.stagingDir, "sessions", "session-"+strconv.FormatInt(nowUnix(), 10)+"-"+strconv.Itoa(i)+".tmp")
-		if err := s.fs.MkdirAll(filepath.Dir(name), 0o700); err != nil {
-			return nil, "", err
-		}
-		file, err := s.fs.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-		if os.IsExist(err) {
-			continue
-		}
-		if err == nil {
-			created = true
-		}
-		return file, name, err
-	}
-	return nil, "", errors.New("create write session: exhausted name attempts")
 }
 
 func (s *Store) regularFileMode(mode os.FileMode) os.FileMode {
@@ -696,33 +674,4 @@ func (s *Store) splitVFSPath(name string) (tenantID, path string, root bool, err
 		return "", "", false, err
 	}
 	return tenantID, path, false, nil
-}
-
-type vfsNodeInfo struct {
-	exists     bool
-	isDir      bool
-	generation uint64
-	size       int64
-	mode       os.FileMode
-	modTime    time.Time
-	options    map[string]string
-}
-
-func (s *Store) vfsNodeInfo(tenantID, path string) (vfsNodeInfo, error) {
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	inode, err := s.resolvePathLocked(tenantID, path)
-	if err != nil {
-		return vfsNodeInfo{}, err
-	}
-	info := fileInfoFromInode(inode)
-	return vfsNodeInfo{
-		exists:     true,
-		isDir:      inode.Kind == fileKindDir,
-		generation: inode.Generation,
-		size:       inode.Size,
-		mode:       info.mode,
-		modTime:    info.modTime,
-		options:    copyOptions(inode.Options),
-	}, nil
 }

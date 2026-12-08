@@ -94,6 +94,8 @@ repair, err := store.Repair(ctx, blobfs.RepairOptions{DryRun: true})
 
 `Store` implements `afero.Fs`, so existing afero helpers can use tenant-prefixed paths such as `tenant-a/docs/file.txt`. `TenantFS(tenantID)` exposes a read-only `io/fs` view rooted at one tenant.
 
+VFS creates publish names immediately, and handles for one inode share live writes with independent offsets. Writable handles commit on Sync or Close; Close releases the handle even when committing fails. Dirty-file Rename commits the source before replacing the target. Object readers remain immutable snapshots; Put returns `ErrConflict` while that inode has pending VFS writes.
+
 `WalkAll` and `WalkTenant` expose exported `WalkResult` snapshots with tenant-relative paths. `CleanupStore` and `CountStoreBeforeCleanup` select regular files using the same filter information; dry-run evaluates filters without deleting files. Cleanup checks inode identity and generation before deletion. Progress callbacks run serially; walk, filter, and error callbacks can run concurrently.
 
 A write error can occur after its transaction has reached the log. Put and GC retain possibly referenced segment files so recovery can resolve the result. WAL I/O failures block further metadata writes and checkpointing until the store is reopened; existing committed snapshots remain readable. Background GC is disabled by default.

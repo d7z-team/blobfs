@@ -24,8 +24,10 @@ type Store struct {
 	lockFile    afero.File
 	cfg         Config
 
-	// Lock order: metaMu → leaseMu → pinMu. Lease and pin locks can also be
-	// acquired independently; never acquire metaMu while holding either.
+	// Lock order: VFS handle → VFS content → metaMu → leaseMu → pinMu.
+	// Lease and pin locks may be acquired independently. Lookup releases metaMu
+	// before waiting for a VFS content lock.
+	vfsFiles               map[uint64]*vfsFileState // metaMu protects membership and references
 	metaMu                 sync.RWMutex
 	meta                   *metadata
 	metaLog                afero.File
@@ -98,6 +100,7 @@ func OpenFS(fs afero.Fs, baseDir string, cfg Config) (_ *Store, openErr error) {
 		lockPath:    filepath.Join(baseDir, "meta", "LOCK"),
 		cfg:         cfg,
 		pins:        map[string]int{},
+		vfsFiles:    map[uint64]*vfsFileState{},
 		handles:     map[storeHandle]struct{}{},
 		leases:      map[string]map[string]*segmentLease{},
 		ctx:         storeCtx,
@@ -283,6 +286,7 @@ func (s *Store) closeHandles() error {
 
 // Close stops background work, waits for in-flight operations, checkpoints
 // metadata, closes resources, and removes the process lock.
+// It discards pending VFS writes; use file Sync or Close to commit them first.
 func (s *Store) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -334,8 +333,8 @@ func TestVFSOpenFileContextCancellationCleansSession(t *testing.T) {
 	if sessions := openWriteSessionCount(store); sessions != 0 {
 		t.Fatalf("open write sessions = %d, want 0", sessions)
 	}
-	if _, err := store.OpenObject(testContext(t), "tenant-a", "vfs/canceled.txt"); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("canceled VFS write became visible: %v", err)
+	if got := readTestBytes(t, store, "tenant-a", "vfs/canceled.txt"); len(got) != 0 {
+		t.Fatalf("created file lost its committed empty version: %q", got)
 	}
 }
 
