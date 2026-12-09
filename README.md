@@ -17,6 +17,7 @@ BlobFS is a local content-addressed storage library for Go. It stores file data 
 - Tombstone deletes, mark/sweep GC, and segment compaction.
 - Range reads, metadata-only updates, and explicit directory records.
 - `afero.Fs` and tenant-rooted `io/fs` support.
+- Bounded object key pages by tenant, prefix, and cursor.
 - Atomic object lease reservation, snapshot walks, and generation-checked file cleanup.
 
 ## Install
@@ -85,6 +86,7 @@ reader, err := store.OpenObject(ctx, tenantID, path)
 rangeReader, err := store.OpenRange(ctx, tenantID, path, offset, length)
 info, err = store.UpdateMetadata(ctx, tenantID, path, metadata)
 err = store.DeleteObject(ctx, tenantID, path)
+page, err := store.ListObjectKeys(ctx, tenantID, blobfs.ListObjectKeysOptions{Prefix: "docs/"})
 
 health, err := store.Health(ctx)
 stats, err := store.Stats(ctx)
@@ -94,7 +96,9 @@ repair, err := store.Repair(ctx, blobfs.RepairOptions{DryRun: true})
 
 `Store` implements `afero.Fs`, so existing afero helpers can use tenant-prefixed paths such as `tenant-a/docs/file.txt`. `TenantFS(tenantID)` exposes a read-only `io/fs` view rooted at one tenant.
 
-VFS creates publish names immediately, and handles for one inode share live writes with independent offsets. Writable handles commit on Sync or Close; Close releases the handle even when committing fails. Dirty-file Rename commits the source before replacing the target. Object readers remain immutable snapshots; Put returns `ErrConflict` while that inode has pending VFS writes.
+VFS creates publish names immediately, and handles for one inode share live writes with independent offsets. Writable handles commit pending writes on Sync or Close. Close releases the handle even when committing fails. Dirty-file Rename commits the source before replacing the target. Object readers remain immutable snapshots, and Put returns `ErrConflict` while that inode has pending VFS writes.
+
+`ListObjectKeys` reads ordered pages of tenant-relative file keys. Start with an empty `Cursor` and continue with each `NextCursor` for the same tenant and prefix, even when a page has no keys. The scan ends when `NextCursor` is empty.
 
 `WalkAll` and `WalkTenant` expose exported `WalkResult` snapshots with tenant-relative paths. `CleanupStore` and `CountStoreBeforeCleanup` select regular files using the same filter information; dry-run evaluates filters without deleting files. Cleanup checks inode identity and generation before deletion. Progress callbacks run serially; walk, filter, and error callbacks can run concurrently.
 
@@ -114,7 +118,7 @@ make vet
 go test -run '^$' -bench . -benchmem ./...
 ```
 
-Lint is pinned to golangci-lint v2.6.0; use a compatible Go toolchain (validated with Go 1.25.3, selectable with `GOTOOLCHAIN=go1.25.3`).
+`make lint` uses golangci-lint v2.6.0 and Go 1.25.3 by default. It caches the checker under `GOCACHE`. Go verifies any automatic toolchain download against the checksum database.
 
 ## License
 

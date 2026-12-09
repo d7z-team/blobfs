@@ -20,6 +20,7 @@ BlobFS 是一个本地嵌入式对象存储库。核心目标是用简单的 Go 
 | 事务提交、checkpoint 调度与日志换代 | [store_meta.go](./store_meta.go) |
 | checkpoint 分片编解码、校验与发布 | [checkpoint.go](./checkpoint.go) |
 | 命名空间解析与对象元数据操作 | [store_obj.go](./store_obj.go) |
+| 对象键分页与宽目录索引 | [object_keys.go](./object_keys.go)、[dir_index.go](./dir_index.go) |
 | 内容准备/提交、分块与 segment 编码 | [store_io.go](./store_io.go)、[chunker.go](./chunker.go)、[segment.go](./segment.go) |
 | 快照读取、租约与回收 | [reader.go](./reader.go)、[lease.go](./lease.go)、[gc.go](./gc.go) |
 | VFS 命名空间与元数据操作 | [vfs.go](./vfs.go) |
@@ -222,11 +223,11 @@ tenant_id/path/to/file
 
 文件或父目录 Rename 保留 inode 身份，句柄按当前归属提交。脏文件 Rename 先提交内容，再原子替换目录项；同步失败保留目标。目录 Rename 只修改目录 inode 与目录项，子树结构保持不变。
 
-Remove/RemoveAll/DeleteTenant 解除名字或子树关联，物理内容由 GC 回收。已经打开的内容继续绑定原 inode；其写句柄 Sync/Close 返回不存在，不能重建旧路径或覆盖同名新 inode。Name() 保留打开时的名称。
+Remove/RemoveAll/DeleteTenant 解除名字或子树关联，物理内容由 GC 回收。已打开的内容继续绑定原 inode。解除关联后，可写句柄的 Sync 或提交待写内容的 Close 返回不存在。Name() 保留打开时的名称。
 
 ObjectReader 保持已提交版本的不可变快照，StatObject 报告已提交元数据。Put/RepairObject 遇到 clean 的活跃 VFS 状态时同步更新其内容来源；遇到 dirty 状态时返回 ErrConflict，调用方可在 VFS Sync 成功后重试。Chmod、Options 等元数据修改由内容提交保留。
 
-Sync 保持句柄打开，提交前的可恢复错误可重试。WAL 已同步且内存已应用后，即使 SUPER/checkpoint 维护失败，也推进共享内容版本并返回维护错误。可写句柄 Close 尝试一次提交后始终终止该句柄，最后一个引用负责 staging 清理、pin 和名额释放，错误合并返回。应用使用文件 Sync/Close 持久化内容；Store.Close 强制关闭剩余句柄，未同步内容回到最近已提交版本。
+Sync 保持句柄打开，提交前的可恢复错误可重试。WAL 已同步且内存已应用后，即使 SUPER/checkpoint 维护失败，也推进共享内容版本并返回维护错误。可写句柄 Close 仅在共享内容有待写数据时尝试提交，随后终止该句柄。最后一个引用负责 staging 清理、pin 和名额释放，错误合并返回。应用使用文件 Sync/Close 持久化内容；Store.Close 强制关闭剩余句柄，未同步内容回到最近已提交版本。
 
 ## 删除、GC 与 Compaction
 
@@ -262,9 +263,17 @@ TTL 为 0 时使用默认 24h，最小 1min，最大 168h。Renew 对不存在/�
 
 opts 为 nil 时启用自动续期；显式 opts 的 AutoRenew 控制开关。读取时每隔 RenewInterval 同步更新一次内存租约，使用申请 TTL；默认间隔 TTL/3，显式间隔必须大于 0 且小于 TTL。续期随实际读取触发。MaxConcurrentLeases 按 handle 数量限制，满额时先清理过期记录。
 
-## 遍历与批量清理
+## 对象键分页
 
-`WalkAll` / `WalkTenant` 使用一致性快照，将 `WalkResult{TenantID, Path, Inode, Depth}` 交给回调。租户根路径为空、深度为 0。租户遍历只复制对应子树，Options 与实时元数据隔离。回调按 Workers 并发执行，顺序不保证；返回 false 全局停止并返回 `context.Canceled`。
+`ListObjectKeys` 按完整键的字节序读取当前租户根可达的文件键，包括降级文件。`Prefix` 按字面匹配，`foo` 可匹配 `foobar` 和 `foo/x`，`foo/` 匹配该目录下的键。空前缀读取整个租户。`Limit` 为 0 时默认 100，上限 1,000。
+
+首次传空 `Cursor`，后续用同一 Store、租户和前缀传入 `NextCursor`。只要 `NextCursor` 非空即可继续，即使当前页没有键或页尾键已被删除。租户删除或重建后，旧游标返回 `ErrConflict`。每页读取当时的命名空间，游标之前的新键留待下一轮扫描。调用方基于枚举结果删除时，按自身的版本和引用规则复核候选键。
+
+分页在元数据读锁内推进有限的目录项，并为定位游标访问必要的祖先。小目录局部排序，宽目录用可重建的有序索引定位前缀和游标。索引随已应用的目录项事务更新，恢复时从 checkpoint 和 WAL 得出的目录映射重建。
+
+## 快照遍历与批量清理
+
+`WalkAll` / `WalkTenant` 先构建一致性快照，再将 `WalkResult{TenantID, Path, Inode, Depth}` 交给回调。租户根路径为空、深度为 0。租户遍历只复制对应子树，Options 与实时元数据隔离。回调按 Workers 并发执行，顺序不保证；返回 false 全局停止并返回 `context.Canceled`。遍历和清理的 `BatchSize` 是快照建成后的回调队列容量。
 
 `CleanupStore` 只删除普通文件，目录用于遍历；目录删除使用 `Remove` / `RemoveAll`。Filter 为 nil 时不选取文件。DryRun 仍执行相同筛选，但不写入。`CountStoreBeforeCleanup` 使用相同完整信息和筛选口径，返回匹配文件数量（files）。
 
@@ -343,17 +352,14 @@ ClearRefCountWarnings
 
 元数据常驻内存；checkpoint 在元数据写锁内执行，默认在 128 次提交或距上次 checkpoint 已过 30s 的提交中触发。每次 Put 独立封存 segment；VFS 同一打开 inode 的非截断写入共用一次原文件复制，提交仍重新处理整个文件。MaxFileSize 是逻辑上限，单次元数据事务仍受 64 MiB frame 上限约束。
 
-`benchmark_test.go` 覆盖小对象写入（内存/磁盘）、不同元数据规模 checkpoint 保存与加载、VFS 局部修改、租户快照、多 segment 租约打开、多句柄共享会话和目录快照。分片缓冲减少逐记录系统调用，租户快照的复制成本随该租户子树增长。运行：
+`benchmark_test.go` 覆盖写入、checkpoint、VFS、租约、快照遍历和对象键分页。分页基准包含首尾页、稀疏目录、索引重建和并发 Rename。分片缓冲减少逐记录系统调用，租户快照的复制成本随子树增长。
 
 ```sh
-go test -run '^$' -bench 'Benchmark(SmallObjectPut|Checkpoint|VFSPartialUpdate|WalkTenantSnapshot|LeasedObjectOpen|VFSSharedOpen|VFSDirectorySnapshot)' -benchmem ./...
-make fmt lint test
-make race
-make cover
-make vet
+go test -run '^$' -bench . -benchmem ./...
+make fmt lint test race cover vet
 ```
 
-模块最低版本为 Go 1.23.3。静态检查固定 golangci-lint v2.6.0，已验证 Go 1.25.3；可通过 `GOTOOLCHAIN=go1.25.3` 选择兼容工具链。
+模块最低版本为 Go 1.23.3。`make lint` 默认用 Go 1.25.3 构建和运行 golangci-lint v2.6.0，并把检查器缓存到 `GOCACHE` 下。
 
 恢复回归见 `checkpoint_test.go` / `transaction_recovery_test.go`，有限的故障交错与租约/清理/GC 混沌场景见 `recovery_chaos_test.go`。afero 后端故障注入验证恢复行为和 Sync 顺序，磁盘往返由现有生命周期、VFS 与可靠性测试覆盖。
 

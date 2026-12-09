@@ -34,7 +34,7 @@ type WalkFunc func(result WalkResult) bool
 // WalkOptions controls callback concurrency, queue capacity, and visibility.
 type WalkOptions struct {
 	Workers        int
-	BatchSize      int
+	BatchSize      int // Capacity of the callback queue after taking the snapshot.
 	IncludeDeleted bool
 }
 

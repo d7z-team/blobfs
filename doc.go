@@ -9,8 +9,8 @@
 // DeleteObject are explicit and context-aware. The Store also implements
 // afero.Fs for callers that prefer filesystem operations over tenant/path
 // object calls. VFS handles share live content by inode with independent offsets.
-// Creation publishes the name immediately; writable handles commit on Sync or Close.
-// File Close always releases the handle, including on commit errors. Dirty-file
+// Creation publishes the name immediately. Writable handles commit pending
+// writes on Sync or Close. File Close always releases the handle. Dirty-file
 // Rename commits the source before replacing the target. Object readers retain
 // immutable snapshots, and Put conflicts with pending VFS writes.
 //
@@ -19,6 +19,7 @@
 // Namespace operations make paths visible or unreachable immediately, while
 // unreachable metadata and physical segment files are reclaimed by GC.
 //
+// ListObjectKeys pages through the current tenant namespace in key order.
 // WalkAll and WalkTenant visit exported WalkResult snapshots. CleanupStore
 // selects regular files from a snapshot and checks inode generation before
 // deleting them. Cleanup progress callbacks are serialized.

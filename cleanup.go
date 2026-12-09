@@ -11,7 +11,7 @@ import (
 // CleanupOptions controls snapshot selection, deletion, and progress reporting.
 type CleanupOptions struct {
 	Workers          int
-	BatchSize        int
+	BatchSize        int // Capacity of the callback queue after taking the snapshot.
 	Filter           func(*CleanupInfo) bool
 	ErrorHandler     func(error, *CleanupInfo)
 	ProgressCallback func(processed, total int64, current *TenantCount) bool

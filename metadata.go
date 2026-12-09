@@ -173,6 +173,7 @@ type metadata struct {
 	Chunks         map[string]*chunkRecord      `json:"-"`
 	Segments       map[string]*segmentRecord    `json:"-"`
 	GC             gcMetadata                   `json:"-"`
+	directoryKeys  directoryKeyIndexes
 }
 
 type metaTx struct {
@@ -259,6 +260,7 @@ func loadMetadata(fs afero.Fs, metaDir string) (*metadata, string, metadataLoadR
 	}
 	recoverInProgressMetadata(meta)
 	recomputeMetaCounters(meta)
+	meta.buildDirectoryIndexes()
 	return meta, logFile, report, nil
 }
 
@@ -363,9 +365,14 @@ func writeMetaTx(file afero.File, tx metaTx) error {
 }
 
 func applyMetaTx(meta *metadata, tx metaTx) {
-	for _, op := range tx.Ops {
+	firstDirChange := len(tx.Ops)
+	for i, op := range tx.Ops {
 		applyMetaOp(meta, op)
+		if i < firstDirChange && (op.Type == "put_dirent" || op.Type == "delete_dirent") {
+			firstDirChange = i
+		}
 	}
+	meta.updateDirectoryIndexes(tx.Ops[firstDirChange:])
 	if tx.TxID > meta.TxID {
 		meta.TxID = tx.TxID
 	}
@@ -652,6 +659,7 @@ func compactMetadata(meta *metadata) {
 		inode := meta.Inodes[parentID]
 		if inode == nil || !inodeVisibleState(inode.State) || inode.Kind != fileKindDir {
 			delete(meta.DirEntries, parentID)
+			delete(meta.directoryKeys, parentID)
 		}
 	}
 

@@ -47,12 +47,7 @@ func (s *Store) commitMetaLocked(ops []metaOp) (err error) {
 		}
 		return err
 	}
-	for _, op := range tx.Ops {
-		applyMetaOp(s.meta, op)
-	}
-	if tx.TxID > s.meta.TxID {
-		s.meta.TxID = tx.TxID
-	}
+	applyMetaTx(s.meta, tx)
 	applied = true
 	s.commitsSinceCheckpoint++
 	if err := saveSuperBlock(s.fs, s.metaDir, s.meta.TxID, s.metaLogName); err != nil {

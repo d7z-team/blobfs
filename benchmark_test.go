@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -264,6 +265,146 @@ func BenchmarkVFSDirectorySnapshot(b *testing.B) {
 					b.Fatalf("snapshot: %d entries, %v, %v", len(entries), readErr, closeErr)
 				}
 			}
+		})
+	}
+}
+
+func BenchmarkListObjectKeys(b *testing.B) {
+	ctx := context.Background()
+	for _, width := range []int{32, 1000, 10000, 100000} {
+		store := &Store{cfg: DefaultConfig(), meta: objectKeyTestDirectory(width, fileKindFile)}
+		opts := ListObjectKeysOptions{Prefix: strings.Repeat("0", 59), Limit: 100}
+		cursors := []string{""}
+		if width > maxObjectKeyLimit {
+			seek := opts
+			seek.Limit = maxObjectKeyLimit
+			for range (width / seek.Limit) * 9 / 10 {
+				page, err := store.ListObjectKeys(ctx, "tenant", seek)
+				if err != nil || page.NextCursor == "" {
+					b.Fatalf("establish late cursor: %v", err)
+				}
+				seek.Cursor = page.NextCursor
+			}
+			cursors = append(cursors, seek.Cursor)
+		}
+		for i, cursor := range cursors {
+			opts.Cursor = cursor
+			b.Run(fmt.Sprintf("%d/%s", width, []string{"first", "late"}[i]), func(b *testing.B) {
+				b.ReportAllocs()
+				for range b.N {
+					page, err := store.ListObjectKeys(ctx, "tenant", opts)
+					if err != nil || len(page.Keys) != min(width, opts.Limit) {
+						b.Fatalf("page size = %d, %v", len(page.Keys), err)
+					}
+				}
+			})
+		}
+	}
+	for _, depth := range []int{0, 32} {
+		b.Run(fmt.Sprintf("sparse/depth=%d", depth), func(b *testing.B) {
+			meta := objectKeyTestDirectory(objectKeyScanBudget*2, fileKindDir)
+			if depth > 0 {
+				entries := meta.DirEntries[1]
+				parentID := uint64(1)
+				for range depth {
+					id := meta.NextInodeID
+					meta.NextInodeID++
+					meta.Inodes[id] = &inodeRecord{InodeID: id, TenantID: "tenant", ParentInode: parentID, Kind: fileKindDir, Name: "dir", State: fileStateActive}
+					meta.DirEntries[parentID] = map[string]uint64{"dir": id}
+					parentID = id
+				}
+				meta.DirEntries[parentID] = entries
+				for _, id := range entries {
+					meta.Inodes[id].ParentInode = parentID
+				}
+				meta.buildDirectoryIndexes()
+			}
+			store := &Store{cfg: DefaultConfig(), meta: meta}
+			opts := ListObjectKeysOptions{Prefix: strings.Repeat("dir/", depth)}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				page, err := store.ListObjectKeys(ctx, "tenant", opts)
+				if err != nil || len(page.Keys) != 0 || page.NextCursor == "" {
+					b.Fatalf("want empty continuation: %+v, %v", page, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkObjectKeyIndexBuild(b *testing.B) {
+	for _, width := range []int{10000, 100000} {
+		b.Run(strconv.Itoa(width), func(b *testing.B) {
+			meta := objectKeyTestDirectory(width, fileKindFile)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				meta.buildDirectoryIndexes()
+			}
+		})
+	}
+}
+
+func BenchmarkListObjectKeysConcurrentRename(b *testing.B) {
+	for _, mode := range []string{"idle", "page", "snapshot"} {
+		b.Run(mode, func(b *testing.B) {
+			store, err := OpenFS(afero.NewMemMapFs(), "/blobfs", DefaultConfig())
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = store.Close() })
+			store.meta = objectKeyTestDirectory(10000, fileKindFile)
+			if err := forceCheckpoint(store); err != nil {
+				b.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				defer close(done)
+				close(started)
+				opts := ListObjectKeysOptions{Limit: 100}
+				for ctx.Err() == nil {
+					var err error
+					switch mode {
+					case "page":
+						var page ObjectKeyPage
+						page, err = store.ListObjectKeys(ctx, "tenant", opts)
+						opts.Cursor = page.NextCursor
+					case "snapshot":
+						_, err = store.takeWalkSnapshot(ctx, "tenant", false)
+					default:
+						return
+					}
+					if err != nil {
+						if ctx.Err() == nil {
+							done <- err
+						}
+						return
+					}
+				}
+			}()
+			<-started
+			samples := make([]time.Duration, b.N)
+			from, to := "tenant/"+strings.Repeat("0", 64), "tenant/moved"
+			b.ResetTimer()
+			for i := range b.N {
+				start := time.Now()
+				if err := store.Rename(from, to); err != nil {
+					b.Fatal(err)
+				}
+				samples[i] = time.Since(start)
+				from, to = to, from
+			}
+			b.StopTimer()
+			cancel()
+			if err := <-done; err != nil {
+				b.Fatal(err)
+			}
+			slices.Sort(samples)
+			b.ReportMetric(float64(samples[(len(samples)-1)*95/100]), "p95-ns/rename")
 		})
 	}
 }

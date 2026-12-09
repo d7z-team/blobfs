@@ -32,8 +32,8 @@ type blobVFSFile struct {
 	dirPos   int
 }
 
-// Close attempts a final commit for writable handles and always releases the
-// handle. Use Sync before Close when a recoverable failure needs a retry.
+// Close commits pending shared writes for writable handles and always releases
+// the handle. Use Sync before Close when a recoverable failure needs a retry.
 func (f *blobVFSFile) Close() error {
 	return f.close(true)
 }
