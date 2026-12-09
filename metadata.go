@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -195,8 +196,9 @@ type metaOp struct {
 }
 
 type metadataLoadReport struct {
-	ReplayWarnings []metadataReplayWarning
-	ValidLogBytes  int64
+	ReplayWarnings      []metadataReplayWarning
+	ValidLogBytes       int64
+	AppliedTransactions int
 }
 
 type metadataReplayWarning struct {
@@ -332,6 +334,7 @@ func replayMetaLog(fs afero.Fs, path string, meta *metadata) (metadataLoadReport
 			return report, fmt.Errorf("%w: metadata transaction gap: want %d got %d", ErrCorrupt, meta.TxID+1, tx.TxID)
 		}
 		applyMetaTx(meta, tx)
+		report.AppliedTransactions++
 		offset += int64(size)
 	}
 }
@@ -765,6 +768,43 @@ func writeFileAtomicSync(fs afero.Fs, path string, data []byte, perm os.FileMode
 		return syncDir(fs, dir)
 	}
 	return errors.New("create atomic metadata temp: exhausted attempts")
+}
+
+var metadataTempPattern = regexp.MustCompile(`^\.tmp-(SUPER[01]|CLEAN_SHUTDOWN)-[0-9]{14}\.[0-9]{9}-(0|[1-9][0-9]?)$`)
+
+// cleanupMetadataTemps runs on the native filesystem under the store lock.
+// It handles only unpublished files from the top-level atomic metadata writes.
+func cleanupMetadataTemps(filesystem afero.Fs, metaDir string) (err error) {
+	dir, err := filesystem.Open(metaDir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	removed := false
+	for {
+		entries, readErr := dir.Readdir(128)
+		for _, entry := range entries {
+			if !entry.Mode().IsRegular() || !metadataTempPattern.MatchString(entry.Name()) {
+				continue
+			}
+			path := filepath.Join(metaDir, entry.Name())
+			if removeErr := filesystem.Remove(path); removeErr == nil {
+				removed = true
+			} else if err == nil && !errors.Is(removeErr, fs.ErrNotExist) {
+				err = fmt.Errorf("remove metadata temp %s: %w", path, removeErr)
+			}
+		}
+		if readErr != nil || len(entries) == 0 {
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				err = errors.Join(err, readErr)
+			}
+			break
+		}
+	}
+	if removed {
+		err = errors.Join(err, dir.Sync())
+	}
+	return err
 }
 
 func inodeVisibleState(state string) bool {

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"sort"
 	"time"
 
@@ -19,7 +18,7 @@ type HealthState string
 const (
 	// HealthOK means the store is open, readable, writable, and has no known corruption.
 	HealthOK HealthState = "OK"
-	// HealthDegraded means the store is usable but has repairable metadata state.
+	// HealthDegraded means the store is usable but has recovery or maintenance warnings.
 	HealthDegraded HealthState = "DEGRADED"
 	// HealthReadOnly means metadata is loaded but basic writable paths are unavailable.
 	HealthReadOnly HealthState = "READ_ONLY"
@@ -141,6 +140,8 @@ const (
 	IssueSegmentWithoutChunks IssueKind = "segment_without_chunks"
 	// IssueMetadataLogTornTail is a crash-torn metadata log tail ignored during replay.
 	IssueMetadataLogTornTail IssueKind = "metadata_log_torn_tail"
+	// IssueMetadataTempCleanup reports an incomplete metadata temp file cleanup.
+	IssueMetadataTempCleanup IssueKind = "metadata_temp_cleanup"
 	// IssueRefCountWarning is a refcount inconsistency warning.
 	IssueRefCountWarning IssueKind = "refcount_warning"
 )
@@ -210,29 +211,6 @@ type RepairAction struct {
 	Target  string
 	Applied bool
 	Message string
-}
-
-// RemoveStaleLock removes a stale store lock on the local filesystem.
-// The caller must first ensure no live process is using the store.
-func RemoveStaleLock(baseDir string) error {
-	baseDir, err := filepath.Abs(baseDir)
-	if err != nil {
-		return err
-	}
-	return RemoveFSStaleLock(afero.NewOsFs(), baseDir)
-}
-
-// RemoveFSStaleLock removes a stale store lock on an afero filesystem.
-// The caller must first ensure no live process is using the store.
-func RemoveFSStaleLock(filesystem afero.Fs, baseDir string) error {
-	if filesystem == nil {
-		return ErrNilFilesystem
-	}
-	err := filesystem.Remove(filepath.Join(filepath.Clean(baseDir), "meta", "LOCK"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	return err
 }
 
 // Health returns a lightweight store health report without scanning all data files.
@@ -312,6 +290,9 @@ func (s *Store) Health(ctx context.Context) (*HealthReport, error) {
 		OK:      len(replayWarnings) == 0,
 		Message: healthMessage(len(replayWarnings) == 0, "metadata log replay was clean", metadataReplayWarningMessage(replayWarnings)),
 	})
+	if s.metadataTempCleanupErr != nil {
+		report.Checks = append(report.Checks, HealthCheck{Name: string(IssueMetadataTempCleanup), Message: s.metadataTempCleanupErr.Error()})
+	}
 	txlogDirOK := s.pathIsDirectory(metaTxLogDir(s.metaDir))
 	report.Checks = append(report.Checks, HealthCheck{Name: "txlog_dir_available", OK: txlogDirOK, Message: healthMessage(txlogDirOK, "metadata log directory is accessible", "metadata log directory is not accessible")})
 	segmentsOK := s.pathIsDirectory(s.segmentsDir)
@@ -340,7 +321,7 @@ func (s *Store) Health(ctx context.Context) (*HealthReport, error) {
 		report.Writable = false
 		return report, nil
 	}
-	if degradedObjects > 0 || hasMissingChunks || hasMissingSegments || !checkpointOK || !backgroundOK || hasCompactingSegments || len(replayWarnings) > 0 || hasRefCountWarnings {
+	if degradedObjects > 0 || hasMissingChunks || hasMissingSegments || !checkpointOK || !backgroundOK || hasCompactingSegments || len(replayWarnings) > 0 || hasRefCountWarnings || s.metadataTempCleanupErr != nil {
 		report.State = HealthDegraded
 	}
 	return report, nil
@@ -553,6 +534,9 @@ func (s *Store) Diagnose(ctx context.Context, opts DiagnoseOptions) (*DiagnoseRe
 		}); err != nil {
 			return report, err
 		}
+	}
+	if s.metadataTempCleanupErr != nil {
+		addIssue(Issue{Kind: IssueMetadataTempCleanup, Severity: SeverityWarn, Path: s.metaDir, Message: s.metadataTempCleanupErr.Error()})
 	}
 	return report, nil
 }

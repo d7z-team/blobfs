@@ -24,10 +24,11 @@
 // selects regular files from a snapshot and checks inode generation before
 // deleting them. Cleanup progress callbacks are serialized.
 //
-// Metadata uses v2 sharded checkpoints and a transaction log. Open truncates
-// crash-torn tails before appending. WAL I/O failures require reopening the
-// store before further writes; uncertain transactions keep their segment files
-// for replay. A returned write error does not necessarily mean rollback.
+// Metadata uses v2 sharded checkpoints and a transaction log. Linux native
+// stores use a process lock that the kernel releases on exit. Open truncates
+// crash-torn tails before appending and counts replayed transactions toward
+// the next checkpoint. WAL I/O failures require reopening before further writes.
+// Transactions with uncertain outcomes retain their segment files for replay.
 //
 // A minimal object workflow:
 //

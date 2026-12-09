@@ -63,6 +63,32 @@ func TestTornLogTruncatedBeforeFurtherWrites(t *testing.T) {
 	}
 }
 
+func TestReplayCountsOnlyTransactionsAfterCheckpoint(t *testing.T) {
+	fsys := afero.NewMemMapFs()
+	path := "/active.log"
+	file, err := fsys.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for txID := uint64(1); txID <= 3; txID++ {
+		if err := writeMetaTx(file, metaTx{TxID: txID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := file.Write([]byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	meta := newMetadata()
+	meta.TxID = 2
+	report, err := replayMetaLog(fsys, path, meta)
+	if err != nil || meta.TxID != 3 || report.AppliedTransactions != 1 || len(report.ReplayWarnings) != 1 {
+		t.Fatalf("replayed through %d, report %+v, error %v", meta.TxID, report, err)
+	}
+}
+
 func TestTornLogTruncateFailurePreservesRecoveryInput(t *testing.T) {
 	fsys, store := openFaultStore(t)
 	putTestBytes(t, store, "tenant-a", "file", []byte("keep"))
@@ -76,11 +102,13 @@ func TestTornLogTruncateFailurePreservesRecoveryInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	fsys.truncateFailures = 1
-	if reopened, err := OpenFS(fsys, "/blobfs", testConfig()); !errors.Is(err, errInjectedFSFault) {
+	// The replay reader closes first, then the append handle closes on failure.
+	fsys.failClosesTo(path, 2)
+	if reopened, err := OpenFS(fsys, "/blobfs", testConfig()); !errors.Is(err, errInjectedFSFault) || !errors.Is(err, errInjectedCloseFault) {
 		if reopened != nil {
 			reopened.Close()
 		}
-		t.Fatalf("truncate fault: %v", err)
+		t.Fatalf("want both truncate and close faults, got %v", err)
 	}
 	reopened, err := OpenFS(fsys, "/blobfs", testConfig())
 	if err != nil {

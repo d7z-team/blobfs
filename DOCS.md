@@ -16,6 +16,7 @@ BlobFS 是一个本地嵌入式对象存储库。核心目标是用简单的 Go 
 | 范围 | 文件 |
 |---|---|
 | Store 生命周期、资源与后台任务 | [store.go](./store.go) |
+| 进程锁与旧锁清理 | [lock.go](./lock.go)、[lock_linux.go](./lock_linux.go) |
 | 元数据记录、WAL、SUPER 与迁移调度 | [metadata.go](./metadata.go) |
 | 事务提交、checkpoint 调度与日志换代 | [store_meta.go](./store_meta.go) |
 | checkpoint 分片编解码、校验与发布 | [checkpoint.go](./checkpoint.go) |
@@ -65,7 +66,7 @@ segment:  SEALED, COMPACTING, MISSING, DELETED
 ```text
 base/
   meta/
-    LOCK
+    LOCK/owner             # Linux 原生后端，其他后端使用普通 LOCK 文件
     SUPER0
     SUPER1
     CLEAN_SHUTDOWN
@@ -141,6 +142,8 @@ update SUPER transaction position/log generation
 ```
 
 txlog frame 包含 magic、payload size、CRC 和 JSON transaction，读写共用 64 MiB payload 上限，超限写入返回 `ErrTooLarge`。回放检查事务连续性，恢复结果至少覆盖有效 SUPER 声明的事务位置。完整 frame CRC 或结构错误返回 `ErrCorrupt`；残缺尾部恢复到最后完整 frame，开放写入前截断并同步日志，再将句柄定位到新尾部。`Health` / `Diagnose` 保留本次断尾恢复告警。
+
+WAL 回放实际应用的事务计入下一次 checkpoint，涵盖多次短周期重启。提交时检查累计计数，日志换代完成后清零。
 
 当前 metadata 格式为 v2。checkpoint 保存六类记录，五个大表最多各分 256 个 JSON Lines 文件，租户表单独保存。每个打开的分片使用标准库默认的 4 KiB 有界缓冲，通过 json.Encoder 写入；Flush、文件 Sync、Close 完成后，才写入最后的 `manifest.json`。加载直接解码为各类记录，校验各分组 Count、文件完整性及记录键唯一性，租户根 inode 按 uint64 解码。
 
@@ -292,7 +295,7 @@ RemoveStaleLock(baseDir)
 RemoveFSStaleLock(fs, baseDir)
 ```
 
-`Health` 做轻量 metadata 和路径可用性检查。它会报告 store 状态、metadata 加载状态、txlog 写入状态、checkpoint 健康状态、corrupt/compacting 状态，以及 torn txlog tail replay 状态。
+`Health` 做轻量 metadata 和路径可用性检查。它报告 Store 状态、WAL 和 checkpoint 健康状态、异常 segment 和启动恢复告警。
 
 `Stats` 聚合内存 metadata，用于获取租户、inode、manifest、chunk、segment、字节和 GC 计数。
 
@@ -315,9 +318,17 @@ DegradeMissing
 ClearRefCountWarnings
 ```
 
-文件清理与 COMPACTING 重置在调用方暂停写入和 GC、关闭写句柄后执行。`CheckObject` / `Scrub` 校验内容并将受损对象标记为 DEGRADED；调用方通过 `RepairObject` 提供完整替换内容，可用 BaseGeneration 检查对象版本。崩溃断尾的 txlog 截断在打开时自动完成，完整日志损坏则返回错误。异常退出留下的 `LOCK` 通过 `RemoveStaleLock` 或 `RemoveFSStaleLock` 显式清理，调用前需确认 store 所有权。
+文件清理与 COMPACTING 重置在调用方暂停写入和 GC、关闭写句柄后执行。`CheckObject` / `Scrub` 校验内容并将受损对象标记为 DEGRADED；调用方通过 `RepairObject` 提供完整替换内容，可用 BaseGeneration 检查对象版本。
 
-后台 GC 在 BackgroundGCInterval > 0 时随 Open 启动，默认关闭。`Close` 取消 store context，等待后台任务和已进入操作结束，关闭 reader/write session，再 checkpoint 并关闭日志；WAL 故障时跳过 checkpoint。正常关闭标记在 checkpoint 和残留文件清理成功后同步写入，下一次打开可靠移除该标记后才开放写入。标记仅用于跳过文件扫描，元数据始终完整校验。
+### 进程锁与重启
+
+Linux 上的 `Open` 和直接传入 `afero.OsFs` 的 `OpenFS` 对 `meta/LOCK/owner` 持有排他 `flock`。持锁贯穿恢复、写入和关闭。退出释放锁，保留目录和锁文件，重启可直接打开。第二个实例快速返回可用 `errors.Is(err, fs.ErrExist)` 判断的占用错误。`RemoveStaleLock` 和使用原生后端的 `RemoveFSStaleLock` 对新版锁做占用探测，保留文件。
+
+升级前先关闭旧进程。若它留下普通 `meta/LOCK` 文件，确认进程已停止后运行 `RemoveStaleLock`。新版锁目录占用同一路径，旧版或自定义 afero 后端的独占创建会在该路径失败。其他平台和自定义后端使用普通锁文件，确认原进程已停止后可用 `RemoveFSStaleLock` 清理。
+
+Linux 原生后端恢复成功后，分批清理 `meta` 顶层的 SUPER 和 CLEAN_SHUTDOWN 暂存文件。清理失败通过 `Health` 和 `Diagnose` 报告，Store 仍可打开并在下次启动重试。诊断条数有限时，优先报告 WAL 和数据恢复问题。
+
+后台 GC 在 BackgroundGCInterval > 0 时随 Open 启动，默认关闭。`Close` 等待后台和在途工作，关闭句柄，尝试 checkpoint，关闭日志后释放锁。正常关闭标记在 checkpoint 和数据暂存清理成功后同步写入，下一次打开可靠移除该标记后才开放写入。标记用于跳过数据暂存和孤儿 segment 扫描，元数据始终完整校验。
 
 ## 配置
 
@@ -350,7 +361,7 @@ ClearRefCountWarnings
 
 ## 性能边界与验证
 
-元数据常驻内存；checkpoint 在元数据写锁内执行，默认在 128 次提交或距上次 checkpoint 已过 30s 的提交中触发。每次 Put 独立封存 segment；VFS 同一打开 inode 的非截断写入共用一次原文件复制，提交仍重新处理整个文件。MaxFileSize 是逻辑上限，单次元数据事务仍受 64 MiB frame 上限约束。
+元数据常驻内存。提交时在元数据写锁内检查 checkpoint 阈值，累计 128 笔事务或距打开 Store 或上次日志换代已满 30s 时触发。每次 Put 独立封存 segment。VFS 同一打开 inode 的非截断写入共用一次原文件复制，提交仍重新处理整个文件。`MaxFileSize` 是逻辑上限，元数据事务受 64 MiB frame 上限约束。
 
 `benchmark_test.go` 覆盖写入、checkpoint、VFS、租约、快照遍历和对象键分页。分页基准包含首尾页、稀疏目录、索引重建和并发 Rename。分片缓冲减少逐记录系统调用，租户快照的复制成本随子树增长。
 
@@ -361,6 +372,6 @@ make fmt lint test race cover vet
 
 模块最低版本为 Go 1.23.3。`make lint` 默认用 Go 1.25.3 构建和运行 golangci-lint v2.6.0，并把检查器缓存到 `GOCACHE` 下。
 
-恢复回归见 `checkpoint_test.go` / `transaction_recovery_test.go`，有限的故障交错与租约/清理/GC 混沌场景见 `recovery_chaos_test.go`。afero 后端故障注入验证恢复行为和 Sync 顺序，磁盘往返由现有生命周期、VFS 与可靠性测试覆盖。
+恢复回归见 `checkpoint_test.go` / `transaction_recovery_test.go`，有限的故障交错与租约/清理/GC 混沌场景见 `recovery_chaos_test.go`。`recovery_linux_test.go` 覆盖强退重开后的 WAL 轮换和元数据暂存清理。
 
 VFS 的共享可见性、身份与故障恢复回归见 `vfs_state_test.go`；其中固定种子的有限并发交错覆盖写入、Rename、删除、GC 和关闭。

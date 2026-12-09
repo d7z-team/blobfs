@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,8 +19,7 @@ type Store struct {
 	metaDir     string
 	segmentsDir string
 	stagingDir  string
-	lockPath    string
-	lockFile    afero.File
+	lock        storeLock
 	cfg         Config
 
 	// Lock order: VFS handle → VFS content → metaMu → leaseMu → pinMu.
@@ -37,6 +35,7 @@ type Store struct {
 	lastCheckpointErr      error
 	metaWriteErr           error
 	recoveryWarnings       []metadataReplayWarning
+	metadataTempCleanupErr error // Set before the Store is returned to callers.
 
 	pinMu sync.Mutex
 	pins  map[string]int
@@ -97,7 +96,6 @@ func OpenFS(fs afero.Fs, baseDir string, cfg Config) (_ *Store, openErr error) {
 		metaDir:     filepath.Join(baseDir, "meta"),
 		segmentsDir: filepath.Join(baseDir, "data", "segments"),
 		stagingDir:  filepath.Join(baseDir, "data", "staging"),
-		lockPath:    filepath.Join(baseDir, "meta", "LOCK"),
 		cfg:         cfg,
 		pins:        map[string]int{},
 		vfsFiles:    map[uint64]*vfsFileState{},
@@ -113,21 +111,22 @@ func OpenFS(fs afero.Fs, baseDir string, cfg Config) (_ *Store, openErr error) {
 		}
 		cancel()
 		if store.metaLog != nil {
-			_ = store.metaLog.Close()
+			if err := store.metaLog.Close(); err != nil {
+				openErr = errors.Join(openErr, err)
+			}
 		}
-		if store.lockFile != nil {
-			_ = store.lockFile.Close()
-			_ = fs.Remove(store.lockPath)
+		if err := store.lock.release(fs); err != nil {
+			openErr = errors.Join(openErr, err)
 		}
 	}()
 	if err := mkdirAllSync(fs, store.metaDir, 0o755); err != nil {
 		return nil, err
 	}
-	lockFile, err := fs.OpenFile(store.lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	var err error
+	store.lock, err = acquireStoreLock(fs, filepath.Join(store.metaDir, storeLockName))
 	if err != nil {
 		return nil, err
 	}
-	store.lockFile = lockFile
 	if err := mkdirAllSync(fs, store.segmentsDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -140,6 +139,7 @@ func OpenFS(fs afero.Fs, baseDir string, cfg Config) (_ *Store, openErr error) {
 		return nil, err
 	}
 	store.recoveryWarnings = append([]metadataReplayWarning(nil), loadReport.ReplayWarnings...)
+	store.commitsSinceCheckpoint = loadReport.AppliedTransactions
 	markerErr := fs.Remove(filepath.Join(store.metaDir, metaCleanShutdownFile))
 	cleanShutdown := markerErr == nil
 	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
@@ -183,6 +183,9 @@ func OpenFS(fs afero.Fs, baseDir string, cfg Config) (_ *Store, openErr error) {
 	store.lastCheckpointTime = time.Now()
 	if err := saveSuperBlock(store.fs, store.metaDir, store.meta.TxID, store.metaLogName); err != nil {
 		return nil, err
+	}
+	if isNativeLinuxFS(fs) {
+		store.metadataTempCleanupErr = cleanupMetadataTemps(fs, store.metaDir)
 	}
 	if store.cfg.GC.BackgroundGCInterval > 0 {
 		store.startBackgroundGC()
@@ -285,7 +288,7 @@ func (s *Store) closeHandles() error {
 }
 
 // Close stops background work, waits for in-flight operations, checkpoints
-// metadata, closes resources, and removes the process lock.
+// metadata, closes resources, and releases the process lock.
 // It discards pending VFS writes; use file Sync or Close to commit them first.
 func (s *Store) Close() error {
 	var closeErr error
@@ -320,15 +323,7 @@ func (s *Store) Close() error {
 				}
 			}
 		}
-		if s.lockFile != nil {
-			closeErr = errors.Join(closeErr, s.lockFile.Close())
-			if err := s.fs.Remove(s.lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				closeErr = errors.Join(closeErr, err)
-			} else {
-				closeErr = errors.Join(closeErr, syncDir(s.fs, s.metaDir))
-			}
-			s.lockFile = nil
-		}
+		closeErr = errors.Join(closeErr, s.lock.release(s.fs))
 	})
 	return closeErr
 }

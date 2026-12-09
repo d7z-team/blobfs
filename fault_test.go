@@ -299,42 +299,28 @@ func simulateCrashWithoutCheckpoint(t *testing.T, store *Store) {
 		if store.metaLog != nil {
 			_ = store.metaLog.Close()
 		}
-		if store.lockFile != nil {
-			_ = store.lockFile.Close()
-		}
-		if err := store.fs.Remove(store.lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("remove lock: %v", err)
+		if err := store.lock.release(store.fs); err != nil {
+			t.Fatalf("release lock: %v", err)
 		}
 	})
 }
 
-func TestStoreCloseJoinsMetadataLogLockAndRemoveErrors(t *testing.T) {
-	fsys := &faultFS{Fs: afero.NewMemMapFs()}
-	store, err := OpenFS(fsys, "/blobfs", testConfig())
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if err := store.MkdirAll("tenant-a/close", 0o755); err != nil {
-		t.Fatalf("mkdirall: %v", err)
-	}
-	nextLog := nextMetaLogName(store.metaLogName)
+func TestStoreCloseJoinsWALRotationAndCloseErrors(t *testing.T) {
+	fsys, store := openFaultStore(t)
+	oldLog := store.metaLogName
+	nextLog := nextMetaLogName(oldLog)
+	fsys.failRemovesContaining(filepath.Join("meta", "txlog", oldLog), 1)
 	fsys.failClosesTo(filepath.Join("meta", "txlog", nextLog), 1)
-	fsys.failClosesTo(filepath.Join("meta", "LOCK"), 1)
-	fsys.failRemovesContaining(filepath.Join("meta", "LOCK"), 1)
 
-	err = store.Close()
+	err := store.Close()
 	if !errors.Is(err, errInjectedCloseFault) {
 		t.Fatalf("close error missing close fault: %v", err)
 	}
 	if !errors.Is(err, errInjectedFSFault) {
 		t.Fatalf("close error missing remove fault: %v", err)
 	}
-	errText := err.Error()
-	if !strings.Contains(errText, nextLog) || !strings.Contains(errText, "LOCK") {
-		t.Fatalf("close error did not retain individual paths: %v", err)
-	}
-	if _, statErr := fsys.Stat(filepath.Join("/blobfs", "meta", "LOCK")); statErr != nil {
-		t.Fatalf("failed lock remove should leave lock for diagnosis: %v", statErr)
+	if !strings.Contains(err.Error(), nextLog) {
+		t.Fatalf("close error did not retain the active log path: %v", err)
 	}
 }
 

@@ -104,6 +104,8 @@ VFS creates publish names immediately, and handles for one inode share live writ
 
 A write error can occur after its transaction has reached the log. Put and GC retain possibly referenced segment files so recovery can resolve the result. WAL I/O failures block further metadata writes and checkpointing until the store is reopened; existing committed snapshots remain readable. Background GC is disabled by default.
 
+On Linux, the kernel releases a native store's lock when its process exits, allowing the next instance to recover automatically. If an earlier version left a `meta/LOCK` file, clear it once after the old process has stopped. See [process locking and restart](./DOCS.md#进程锁与重启).
+
 ## Documentation
 
 See [DOCS.md](./DOCS.md) for storage layout, metadata design, GC, recovery, VFS semantics, and configuration details.
